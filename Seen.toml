@@ -2,7 +2,7 @@ manifest-version = 1
 
 [project]
 name = "seen_audio"
-version = "0.1.1"
+version = "0.1.2"
 language = "en"
 description = "Float audio mixer on SDL3 playback streams, streaming/spatial audio, and WAV/Ogg decoders"
 modules = [

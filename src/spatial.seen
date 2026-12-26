@@ -1,4 +1,7 @@
 import seen_math.runtime.{seen_cos, seen_sin, seen_sqrt}
+import seen_mem.memory.{MemView, memViewAlloc, memViewFree}
+
+extern fun __ReadFileBytes(path: String) r: Array<Int>
 // Sound that comes from a place (phase 8), for headphones.
 //
 // Each ear hears a source through a round head (Brown and Duda, "A
@@ -173,10 +176,131 @@ fun spatialPast(voice: SpatialVoice, back: Float) r: Float {
         + voice.history.get((newest - whole - 1) % SPATIAL_HISTORY) * part
 }
 
+
+// Measured head-related impulse responses (HRIR): a direction grid with each
+// ear's short response measured from a real head or dummy head, replacing
+// the round-head model when loaded.
+//
+// File format ("SHR1", little-endian):
+//   u32 magic "SHR1"; u32 sampleRate; u32 tapCount; u32 directionCount;
+//   per direction: f32 azimuthDeg, f32 elevationDeg,
+//                  tapCount f32 left ear, tapCount f32 right ear.
+// Azimuth 0 faces ahead (+z), +90 is right (+x); elevation +90 is up (+y).
+// Measured sets are not bundled (licences differ); load a set the game ships.
+class SpatialHrirSet {
+    var valid: Bool
+    var sampleRate: Int
+    var tapCount: Int
+    var directionCount: Int
+    var azimuths: Array<Float>
+    var elevations: Array<Float>
+    var left: Array<Float>
+    var right: Array<Float>
+}
+
+fun spatialHrirEmpty() r: SpatialHrirSet {
+    return SpatialHrirSet {
+        valid: false, sampleRate: 0, tapCount: 0, directionCount: 0,
+        azimuths: Array<Float>(), elevations: Array<Float>(), left: Array<Float>(), right: Array<Float>()
+    }
+}
+
+let SPATIAL_HRIR_MAX_TAPS = 1024
+let SPATIAL_HRIR_MAX_DIRECTIONS = 8192
+
+fun spatialHrirU32(bytes: Array<Int>, at: Int) r: Int {
+    if at < 0 || at + 4 > bytes.length() { return 0 }
+    let b0 = bytes.get(at) & 255
+    let b1 = bytes.get(at + 1) & 255
+    let b2 = bytes.get(at + 2) & 255
+    let b3 = bytes.get(at + 3) & 255
+    return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+}
+
+fun spatialHrirF32(bytes: Array<Int>, at: Int, scratch: MemView) r: Float {
+    scratch.storeI32(0, spatialHrirU32(bytes, at))
+    return scratch.loadF32(0)
+}
+
+// Parses an SHR1 measured HRIR set; an invalid set (valid false) on any bad
+// magic, range, truncation or trailing data. All or nothing.
+fun spatialHrirParse(bytes: Array<Int>) r: SpatialHrirSet {
+    var set = spatialHrirEmpty()
+    if bytes.length() < 16 { return set }
+    if spatialHrirU32(bytes, 0) != 1398096980 { return set }
+    let sampleRate = spatialHrirU32(bytes, 4)
+    let tapCount = spatialHrirU32(bytes, 8)
+    let directionCount = spatialHrirU32(bytes, 12)
+    if sampleRate < 8000 || sampleRate > 192000 { return set }
+    if tapCount < 1 || tapCount > SPATIAL_HRIR_MAX_TAPS { return set }
+    if directionCount < 1 || directionCount > SPATIAL_HRIR_MAX_DIRECTIONS { return set }
+    let directionBytes = 8 + tapCount * 8
+    // Guard against overflow past Seen's integer range before multiplying.
+    if directionCount > (bytes.length() - 16) / directionBytes { return set }
+    if 16 + directionCount * directionBytes != bytes.length() { return set }
+    let scratch = memViewAlloc(4)
+    if scratch.isNull() { return set }
+    var good = true
+    for d in 0..directionCount {
+        let at = 16 + d * directionBytes
+        let az = spatialHrirF32(bytes, at, scratch)
+        let el = spatialHrirF32(bytes, at + 4, scratch)
+        if az < -360.0 || az > 360.0 || el < -90.0 || el > 90.0 { good = false }
+        set.azimuths.push(az)
+        set.elevations.push(el)
+        for k in 0..tapCount {
+            set.left.push(spatialHrirF32(bytes, at + 8 + k * 4, scratch))
+            set.right.push(spatialHrirF32(bytes, at + 8 + (tapCount + k) * 4, scratch))
+        }
+    }
+    // The scratch view is released once its last read is done.
+    unsafe { memViewFree(scratch) }
+    if not good { return spatialHrirEmpty() }
+    set.valid = true
+    set.sampleRate = sampleRate
+    set.tapCount = tapCount
+    set.directionCount = directionCount
+    return set
+}
+
+// Reads an SHR1 set from disk. Missing or malformed files give an invalid
+// set, leaving the round-head model in use.
+fun spatialHrirLoad(path: String) r: SpatialHrirSet {
+    if path == "" { return spatialHrirEmpty() }
+    let bytes = __ReadFileBytes(path)
+    return spatialHrirParse(bytes)
+}
+
+// The direction in the grid closest to unit vector (dx, dy, dz) in the
+// listener's axes (x right, y up, z ahead).
+fun spatialHrirNearest(set: SpatialHrirSet, dx: Float, dy: Float, dz: Float) r: Int {
+    var best = 0
+    var bestDot = -2.0
+    for d in 0..set.directionCount {
+        let az = set.azimuths.get(d) * SPATIAL_PI / 180.0
+        let el = set.elevations.get(d) * SPATIAL_PI / 180.0
+        let ce = seen_cos(el)
+        let ex = ce * seen_sin(az)
+        let ey = seen_sin(el)
+        let ez = ce * seen_cos(az)
+        let dot = ex * dx + ey * dy + ez * dz
+        if dot > bestDot {
+            bestDot = dot
+            best = d
+        }
+    }
+    return best
+}
+
 // Puts `input` (one channel) at the voice's place and adds it to `out`
-// (left and right in turn), `frames` long.
-fun spatialMix(voice: SpatialVoice, listener: SpatialListener, input: Array<Float>, out: Array<Float>, frames: Int, sampleRate: Int) {
+// (left and right in turn), `frames` long. Uses the round-head model unless
+// `hrir` is a valid measured set.
+fun spatialMixWithHrir(voice: SpatialVoice, listener: SpatialListener, hrir: SpatialHrirSet, input: Array<Float>, out: Array<Float>, frames: Int, sampleRate: Int) {
     if frames <= 0 || sampleRate <= 0 { return }
+    if hrir.valid && hrir.sampleRate > 0 && hrir.tapCount > 0 {
+        spatialMixMeasured(voice, listener, hrir, input, out, frames, sampleRate)
+        return
+    }
     let rate = sampleRate as Float
     while voice.history.length() < SPATIAL_HISTORY { voice.history.push(0.0) }
     let direction = spatialDirection(voice, listener)
@@ -330,4 +454,57 @@ fun spatialRoomMix(room: SpatialRoom, input: Array<Float>, out: Array<Float>, fr
         out.set(2 * f, out.get(2 * f) + left * room.wet * 0.35)
         out.set(2 * f + 1, out.get(2 * f + 1) + right * room.wet * 0.35)
     }
+}
+
+
+// Measured-response mix: the same distance loudness and air/wall low-pass
+// feed the history, then each ear convolves it with the nearest measured
+// impulse response (resampled to this device rate).
+fun spatialMixMeasured(voice: SpatialVoice, listener: SpatialListener, hrir: SpatialHrirSet, input: Array<Float>, out: Array<Float>, frames: Int, sampleRate: Int) {
+    while voice.history.length() < SPATIAL_HISTORY { voice.history.push(0.0) }
+    let rate = sampleRate as Float
+    let direction = spatialDirection(voice, listener)
+    let far = direction.get(3)
+    let wall = spatialWithin(voice.occlusion, 0.0, 1.0)
+    let loudness = spatialLoudness(far, voice.near, voice.rolloff) * (1.0 - 0.65 * wall)
+    let open = 20000.0 / (1.0 + far / 60.0)
+    let cutoff = open * (1.0 - wall) + 600.0 * wall
+    let turn = 2.0 * SPATIAL_PI * cutoff / rate
+    let dull = turn / (1.0 + turn)
+    if voice.fresh {
+        voice.dull = dull
+        voice.fresh = false
+    }
+    let nearest = spatialHrirNearest(hrir, direction.get(0), direction.get(1), direction.get(2))
+    let base = nearest * hrir.tapCount
+    // History samples are at the device rate; taps are at the set's rate.
+    let step = (hrir.sampleRate as Float) / rate
+    let count = frames as Float
+    let span = (hrir.tapCount as Float) * step
+    for f in 0..frames {
+        let glide = ((f + 1) as Float) / count
+        let soft = voice.dull + (dull - voice.dull) * glide
+        voice.dullState = voice.dullState + soft * (input.get(f) - voice.dullState)
+        voice.history.set(voice.at % SPATIAL_HISTORY, voice.dullState)
+        voice.at = (voice.at + 1) % SPATIAL_HISTORY
+        var l = 0.0
+        var r = 0.0
+        for k in 0..hrir.tapCount {
+            let back = (k as Float) * step
+            // Give up on taps older than the history once the step is > 1.
+            if back < (SPATIAL_HISTORY as Float) {
+                let x = spatialPast(voice, back)
+                l = l + hrir.left.get(base + k) * x
+                r = r + hrir.right.get(base + k) * x
+            }
+        }
+        out.set(2 * f, out.get(2 * f) + l * loudness)
+        out.set(2 * f + 1, out.get(2 * f + 1) + r * loudness)
+    }
+    voice.dull = dull
+}
+
+// Round-head model only (measured HRIR not supplied).
+fun spatialMix(voice: SpatialVoice, listener: SpatialListener, input: Array<Float>, out: Array<Float>, frames: Int, sampleRate: Int) {
+    spatialMixWithHrir(voice, listener, spatialHrirEmpty(), input, out, frames, sampleRate)
 }

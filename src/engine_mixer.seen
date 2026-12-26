@@ -248,6 +248,8 @@ class AudioMixer {
     var listener: SpatialListener
     var rooms: Array<SpatialRoom>
     var roomInput: Array<Float>
+    // Measured HRIR set when loaded (spatial.seen); empty uses the round head.
+    var hrir: SpatialHrirSet
 
     static fun new() r: AudioMixer {
         var buses = Array<AudioBus>()
@@ -265,8 +267,22 @@ class AudioMixer {
             deviceBuffer: memViewNull(),
             listener: spatialListenerNew(),
             rooms: Array<SpatialRoom>(),
-            roomInput: Array<Float>()
+            roomInput: Array<Float>(),
+            hrir: spatialHrirEmpty()
         }
+    }
+
+    // Loads a measured HRIR set (SHR1) for placed voices. False (and the
+    // round-head model stays in use) when the file is missing or malformed.
+    fun loadHrir(path: String) r: Bool {
+        let loaded = spatialHrirLoad(path)
+        if not loaded.valid { return false }
+        this.hrir = loaded
+        return true
+    }
+
+    fun clearHrir() {
+        this.hrir = spatialHrirEmpty()
     }
 
     // An in-memory sound at a place (metres, the engine's axes), in stereo
@@ -728,7 +744,7 @@ class AudioMixer {
         }
         seenAudioVoiceTrim(sound)
         if placed {
-            spatialMix(sound.spatial, this.listener, lone, mixed, bufFrames, outRate)
+            spatialMixWithHrir(sound.spatial, this.listener, this.hrir, lone, mixed, bufFrames, outRate)
             if this.rooms.length() > 0 {
                 // A room answers evenly, so it fades less with distance.
                 let far = spatialDirection(sound.spatial, this.listener).get(3)

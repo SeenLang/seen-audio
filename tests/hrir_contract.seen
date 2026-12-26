@@ -1,0 +1,76 @@
+import seen_audio.spatial
+
+fun require(c: Bool, m: String) {
+    if not c { abort("FAIL: " + m) }
+}
+
+fun approx(a: Float, b: Float) r: Bool {
+    var d = a - b
+    if d < 0.0 { d = 0.0 - d }
+    return d < 0.0001
+}
+
+fun pushU32(b: Array<Int>, v: Int) {
+    b.push(v & 255)
+    b.push((v >> 8) & 255)
+    b.push((v >> 16) & 255)
+    b.push((v >> 24) & 255)
+}
+
+fun pushF32(b: Array<Int>, v: Float) {
+    let m = seen_mem.memory.memViewAlloc(4)
+    m.storeF32(0, v)
+    pushU32(b, m.loadI32(0))
+    unsafe { seen_mem.memory.memViewFree(m) }
+}
+
+fun main() r: Int {
+    // Two directions: ahead (0,0,1) and right (1,0,0), 2 taps each.
+    var bytes = Array<Int>()
+    pushU32(bytes, 1398096980)
+    pushU32(bytes, 48000)
+    pushU32(bytes, 2)
+    pushU32(bytes, 2)
+    // ahead: left taps 0.5,0.25; right 0.25,0.5
+    pushF32(bytes, 0.0)
+    pushF32(bytes, 0.0)
+    pushF32(bytes, 0.5)
+    pushF32(bytes, 0.25)
+    pushF32(bytes, 0.25)
+    pushF32(bytes, 0.5)
+    // right: left taps 0.1,0.0; right 0.6,0.3
+    pushF32(bytes, 90.0)
+    pushF32(bytes, 0.0)
+    pushF32(bytes, 0.1)
+    pushF32(bytes, 0.0)
+    pushF32(bytes, 0.6)
+    pushF32(bytes, 0.3)
+    let set = spatialHrirParse(bytes)
+    require(set.valid and set.tapCount == 2 and set.directionCount == 2 and set.sampleRate == 48000, "parse")
+    require(spatialHrirNearest(set, 0.0, 0.0, 1.0) == 0, "nearest ahead")
+    require(spatialHrirNearest(set, 0.99, 0.0, 0.1) == 1, "nearest right")
+    // Truncated and trailing data are rejected.
+    require(not spatialHrirParse(bytes.slice(0, bytes.length() - 1)).valid, "truncated")
+    var extra = bytes.clone()
+    extra.push(0)
+    require(not spatialHrirParse(extra).valid, "trailing")
+    // Mix a constant 1 source from ahead at 1 m: left = 0.5 + 0.25, right = 0.25 + 0.5.
+    var voice = spatialVoiceNew()
+    voice.on = true
+    voice.x = 0.0
+    voice.y = 0.0
+    voice.z = 1.0
+    let listener = spatialListenerNew()
+    let input = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    let out = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    spatialMixWithHrir(voice, listener, set, input, out, 6, 48000)
+    // By the third frame both taps have arrived; far loudness 1/1 = 1.
+    require(approx(out.get(2 * 4), 0.75), "measured left sum")
+    require(approx(out.get(2 * 4 + 1), 0.75), "measured right sum")
+    // Invalid set falls back to the round-head model (nonzero audio).
+    let fallback = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    spatialMix(voice, listener, input, fallback, 6, 48000)
+    require(fallback.get(4) > 0.0 or fallback.get(5) > 0.0, "fallback")
+    println("HRIR contract ok")
+    return 0
+}
