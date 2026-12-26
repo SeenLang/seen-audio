@@ -1,4 +1,4 @@
-import seen_math.runtime.{seen_cos, seen_sin, seen_sqrt}
+import math.math.{cos, sin, sqrt}
 import seen_mem.memory.{MemView, memViewAlloc, memViewFree}
 
 extern fun __ReadFileBytes(path: String) r: Array<Int>
@@ -108,7 +108,7 @@ fun spatialAngle(c: Float) r: Float {
     let v = spatialWithin(c, -1.0, 1.0)
     var a = v
     if a < 0.0 { a = 0.0 - a }
-    let angle = seen_sqrt(1.0 - a) * (1.5707288 + a * (-0.2121144 + a * (0.0742610 - 0.0187293 * a)))
+    let angle = sqrt(1.0 - a) * (1.5707288 + a * (-0.2121144 + a * (0.0742610 - 0.0187293 * a)))
     if v < 0.0 { return SPATIAL_PI - angle }
     return angle
 }
@@ -119,7 +119,7 @@ fun spatialDirection(voice: SpatialVoice, listener: SpatialListener) r: Array<Fl
     let dx = voice.x - listener.x
     let dy = voice.y - listener.y
     let dz = voice.z - listener.z
-    let far = seen_sqrt(dx * dx + dy * dy + dz * dz)
+    let far = sqrt(dx * dx + dy * dy + dz * dz)
     if far < 0.001 { return [0.0, 0.0, 1.0, 0.001] }
     return [
         (dx * listener.right.get(0) + dy * listener.right.get(1) + dz * listener.right.get(2)) / far,
@@ -134,7 +134,7 @@ fun spatialDoppler(voice: SpatialVoice, listener: SpatialListener) r: Float {
     let dx = voice.x - listener.x
     let dy = voice.y - listener.y
     let dz = voice.z - listener.z
-    let far = seen_sqrt(dx * dx + dy * dy + dz * dz)
+    let far = sqrt(dx * dx + dy * dy + dz * dz)
     if far < 0.001 { return 1.0 }
     let most = SPATIAL_SOUND_SPEED * 0.6
     let source = spatialWithin((voice.velX * dx + voice.velY * dy + voice.velZ * dz) / far, 0.0 - most, most)
@@ -149,10 +149,10 @@ fun spatialEarAt(direction: Array<Float>, side: Float, loudness: Float, rate: Fl
     let half = SPATIAL_PI * 0.5
     let crossing = SPATIAL_HEAD_RADIUS / SPATIAL_SOUND_SPEED
     // Straight to the ear on its own side, round the head on the other.
-    var late = 0.0 - crossing * seen_cos(angle)
+    var late = 0.0 - crossing * cos(angle)
     if angle > half { late = crossing * (angle - half) }
     let least = SPATIAL_SHADOW_LEAST
-    let shadow = (1.0 + least * 0.5) + (1.0 - least * 0.5) * seen_cos(angle / SPATIAL_SHADOW_ANGLE * SPATIAL_PI)
+    let shadow = (1.0 + least * 0.5) + (1.0 - least * 0.5) * cos(angle / SPATIAL_SHADOW_ANGLE * SPATIAL_PI)
     // Close by, the nearer ear is nearer by a real share of the way.
     let far = direction.get(3)
     var earFar = far - SPATIAL_HEAD_RADIUS * direction.get(0) * side
@@ -279,10 +279,10 @@ fun spatialHrirNearest(set: SpatialHrirSet, dx: Float, dy: Float, dz: Float) r: 
     for d in 0..set.directionCount {
         let az = set.azimuths.get(d) * SPATIAL_PI / 180.0
         let el = set.elevations.get(d) * SPATIAL_PI / 180.0
-        let ce = seen_cos(el)
-        let ex = ce * seen_sin(az)
-        let ey = seen_sin(el)
-        let ez = ce * seen_cos(az)
+        let ce = cos(el)
+        let ex = ce * sin(az)
+        let ey = sin(el)
+        let ez = ce * cos(az)
         let dot = ex * dx + ey * dy + ez * dz
         if dot > bestDot {
             bestDot = dot
@@ -338,7 +338,7 @@ fun spatialMixWithHrir(voice: SpatialVoice, listener: SpatialListener, hrir: Spa
     let front = 0.5 + 0.5 * direction.get(2)
     let echoes = Array<Float>()
     for k in 0..SPATIAL_ECHOES {
-        let late = echoSpan.get(k) * seen_cos(aside * 0.5) * seen_sin(echoTurn.get(k) * (SPATIAL_PI * 0.5 - height)) + echoBase.get(k)
+        let late = echoSpan.get(k) * cos(aside * 0.5) * sin(echoTurn.get(k) * (SPATIAL_PI * 0.5 - height)) + echoBase.get(k)
         echoes.push(late * rate / 44100.0)
     }
     let echoShare = 0.35 * front

@@ -1,5 +1,6 @@
-import seen_math.runtime.{seen_sqrt}
+import math.math.{sqrt}
 import seen_mem.memory.{MemView, memViewAlloc, memViewFree, memViewNull}
+import seen_audio.engine_wav.{WavData}
 
 // Audio mixer for the HeartOn engine (E10).
 //
@@ -197,7 +198,7 @@ fun seenAudioVoiceFill(sound: MixerSound, frames: Int) {
             sound.sourceFrame = sound.sourceFrame + got
         } else {
             let base = sound.sourceFrame * channels
-            for i in 0..count * channels { sound.window.push(sound.wav.samples.get(base + i)) }
+            for i in 0..count * channels { sound.window.push(sound.wav.samples.get(base + i).clone()) }
             sound.sourceFrame = sound.sourceFrame + count
         }
     }
@@ -748,7 +749,7 @@ class AudioMixer {
             if this.rooms.length() > 0 {
                 // A room answers evenly, so it fades less with distance.
                 let far = spatialDirection(sound.spatial, this.listener).get(3)
-                let share = seen_sqrt(spatialLoudness(far, sound.spatial.near, sound.spatial.rolloff)) * (1.0 - 0.5 * sound.spatial.occlusion)
+                let share = sqrt(spatialLoudness(far, sound.spatial.near, sound.spatial.rolloff)) * (1.0 - 0.5 * sound.spatial.occlusion)
                 for i in 0..bufFrames { this.roomInput.set(i, this.roomInput.get(i) + lone.get(i) * share) }
             }
         }

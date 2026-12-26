@@ -1,9 +1,9 @@
 version = 2
-manifest_sha256 = "07ff0159da0a98af0ea6b88a13e2bde8d164a00c4af9ed1843686773785550b5"
+manifest_sha256 = "8488ead4e267479824ab5a179e7ef1126da26810d5ec0b6a7f376af5708c69ae"
 
 [root]
 name = "seen_audio"
-version = "0.1.1"
+version = "0.1.2"
 
 [[root.dependencies]]
 alias = "seen_math"
@@ -39,7 +39,7 @@ source = "hosted-registry"
 registry_origin = "https://seen.yousef.codes/packages"
 archive_sha256 = "bdbd78368a8361fa44b29e7efc07ee79503b41b73e5adb0edb0216dff836124c"
 target_path = "packages/seen/math/0.1.0/bdbd78368a8361fa44b29e7efc07ee79503b41b73e5adb0edb0216dff836124c/math-0.1.0.seenpkg.tgz"
-metadata_version = 783
+metadata_version = 785
 capabilities = ["ffi"]
 grants = ["ffi"]
 dependencies = []
@@ -51,7 +51,7 @@ source = "hosted-registry"
 registry_origin = "https://seen.yousef.codes/packages"
 archive_sha256 = "e72d8f364bbf2b7a17dd7eb0a130dc5d69fcc528d218afcc8ce757df57f955e1"
 target_path = "packages/seen/mem/0.1.0/e72d8f364bbf2b7a17dd7eb0a130dc5d69fcc528d218afcc8ce757df57f955e1/mem-0.1.0.seenpkg.tgz"
-metadata_version = 783
+metadata_version = 785
 capabilities = ["ffi", "unsafe"]
 grants = ["ffi", "unsafe"]
 dependencies = []
@@ -63,7 +63,7 @@ source = "hosted-registry"
 registry_origin = "https://seen.yousef.codes/packages"
 archive_sha256 = "a883e2658c3995ec379408049bb6b426abce9cc8662b845871859890a5992f03"
 target_path = "packages/seen/sdl3/0.1.0/a883e2658c3995ec379408049bb6b426abce9cc8662b845871859890a5992f03/sdl3-0.1.0.seenpkg.tgz"
-metadata_version = 783
+metadata_version = 785
 capabilities = ["ffi", "native-link", "unsafe"]
 grants = ["ffi", "native-link", "unsafe"]
 dependencies = []

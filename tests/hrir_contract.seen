@@ -1,4 +1,5 @@
 import seen_audio.spatial
+import seen_mem.memory.{memViewAlloc, memViewFree}
 
 fun require(c: Bool, m: String) {
     if not c { abort("FAIL: " + m) }
@@ -18,10 +19,10 @@ fun pushU32(b: Array<Int>, v: Int) {
 }
 
 fun pushF32(b: Array<Int>, v: Float) {
-    let m = seen_mem.memory.memViewAlloc(4)
+    let m = memViewAlloc(4)
     m.storeF32(0, v)
     pushU32(b, m.loadI32(0))
-    unsafe { seen_mem.memory.memViewFree(m) }
+    unsafe { memViewFree(m) }
 }
 
 fun main() r: Int {
@@ -50,7 +51,11 @@ fun main() r: Int {
     require(spatialHrirNearest(set, 0.0, 0.0, 1.0) == 0, "nearest ahead")
     require(spatialHrirNearest(set, 0.99, 0.0, 0.1) == 1, "nearest right")
     // Truncated and trailing data are rejected.
-    require(not spatialHrirParse(bytes.slice(0, bytes.length() - 1)).valid, "truncated")
+    var truncated = Array<Int>()
+    for index in 0..bytes.length() - 1 {
+        truncated.push(bytes.get(index))
+    }
+    require(not spatialHrirParse(truncated).valid, "truncated")
     var extra = bytes.clone()
     extra.push(0)
     require(not spatialHrirParse(extra).valid, "trailing")
@@ -61,12 +66,16 @@ fun main() r: Int {
     voice.y = 0.0
     voice.z = 1.0
     let listener = spatialListenerNew()
-    let input = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
-    let out = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    spatialMixWithHrir(voice, listener, set, input, out, 6, 48000)
-    // By the third frame both taps have arrived; far loudness 1/1 = 1.
-    require(approx(out.get(2 * 4), 0.75), "measured left sum")
-    require(approx(out.get(2 * 4 + 1), 0.75), "measured right sum")
+    let frames = 64
+    var input = Array<Float>()
+    for index in 0..frames { input.push(1.0) }
+    var out = Array<Float>()
+    for index in 0..frames * 2 { out.push(0.0) }
+    spatialMixWithHrir(voice, listener, set, input, out, frames, 48000)
+    // After the air/wall low-pass settles, both taps have arrived at full
+    // gain and the far loudness is 1/1 = 1.
+    require(approx(out.get(2 * 20), 0.75), "measured left sum")
+    require(approx(out.get(2 * 20 + 1), 0.75), "measured right sum")
     // Invalid set falls back to the round-head model (nonzero audio).
     let fallback = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     spatialMix(voice, listener, input, fallback, 6, 48000)
