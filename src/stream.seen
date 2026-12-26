@@ -1,0 +1,360 @@
+import seen_mem.memory.{MemView, memViewAlloc, memViewFree, memViewNull}
+// Streamed audio sources (E10): WAV (PCM 8/16/24/32-bit, float 32,
+// extensible) read from disk in chunks, and Ogg Vorbis through
+// libvorbisfile, decoded to 16-bit PCM into a buffer this module owns. Loop
+// points come from a WAV `smpl` chunk or are set by the caller. The parsers
+// are pure functions so they test without files.
+
+extern fun fopen(path: Int, mode: Int) r: Int
+extern fun fread(ptr: Int, size: Int, count: Int, file: Int) r: Int
+extern fun fseek(file: Int, offset: Int, whence: Int) r: Int32
+extern fun fclose(file: Int) r: Int32
+extern fun ov_fopen(path: Int, vf: Int) r: Int32
+extern fun ov_clear(vf: Int) r: Int32
+extern fun ov_pcm_total(vf: Int, link: Int32) r: Int
+extern fun ov_pcm_seek(vf: Int, pos: Int) r: Int32
+extern fun ov_read(vf: Int, buffer: Int, length: Int32, bigEndian: Int32, word: Int32, signed: Int32, bitstream: Int) r: Int
+
+let AUDIO_STREAM_NONE = 0
+let AUDIO_STREAM_WAV = 1
+let AUDIO_STREAM_OGG = 2
+let AUDIO_SEEK_SET: Int = 0
+// sizeof(OggVorbis_File) is 944 on x86-64 libvorbisfile 1.3; rounded up.
+let AUDIO_OGG_FILE_BYTES = 1024
+let AUDIO_STREAM_SCRATCH_BYTES = 65536
+let AUDIO_WAV_FORMAT_PCM = 1
+let AUDIO_WAV_FORMAT_FLOAT = 3
+let AUDIO_WAV_FORMAT_EXTENSIBLE = 65534
+
+fun audioU16(bytes: Array<Int>, o: Int) r: Int {
+    return bytes.get(o) + bytes.get(o + 1) * 256
+}
+
+fun audioU32(bytes: Array<Int>, o: Int) r: Int {
+    return bytes.get(o) + bytes.get(o + 1) * 256 + bytes.get(o + 2) * 65536 + bytes.get(o + 3) * 16777216
+}
+
+fun audioTag(bytes: Array<Int>, o: Int, a: Int, b: Int, c: Int, d: Int) r: Bool {
+    return bytes.get(o) == a && bytes.get(o + 1) == b && bytes.get(o + 2) == c && bytes.get(o + 3) == d
+}
+
+// A WAV `fmt ` body: [format (1 PCM, 3 float, else 0), channels, rate,
+// bits, block align]. Extensible files report their sub-format.
+fun audioWavParseFmt(body: Array<Int>) r: Array<Int> {
+    var out = Array<Int>()
+    for k in 0..5 { out.push(0) }
+    if body.length() < 16 { return out }
+    var format = audioU16(body, 0)
+    if format == AUDIO_WAV_FORMAT_EXTENSIBLE {
+        format = 0
+        if body.length() >= 26 { format = audioU16(body, 24) }
+    }
+    if format != AUDIO_WAV_FORMAT_PCM && format != AUDIO_WAV_FORMAT_FLOAT { format = 0 }
+    out.set(0, format)
+    out.set(1, audioU16(body, 2))
+    out.set(2, audioU32(body, 4))
+    out.set(3, audioU16(body, 14))
+    out.set(4, audioU16(body, 12))
+    return out
+}
+
+// The first loop of a `smpl` body: [start, end) in frames, or [-1, -1].
+// The chunk stores an inclusive end.
+fun audioWavParseSmpl(body: Array<Int>) r: Array<Int> {
+    var out = Array<Int>()
+    out.push(-1)
+    out.push(-1)
+    if body.length() < 36 + 24 { return out }
+    if audioU32(body, 28) < 1 { return out }
+    let start = audioU32(body, 36 + 8)
+    let end = audioU32(body, 36 + 12)
+    if end < start { return out }
+    out.set(0, start)
+    out.set(1, end + 1)
+    return out
+}
+
+// Vorbis identification header in the first Ogg page: [channels, rate], or
+// [0, 0] when the bytes are not Ogg Vorbis.
+fun audioOggParseIdent(bytes: Array<Int>) r: Array<Int> {
+    var out = Array<Int>()
+    out.push(0)
+    out.push(0)
+    if bytes.length() < 28 || not audioTag(bytes, 0, 79, 103, 103, 83) { return out }
+    let segments = bytes.get(26)
+    let packet = 27 + segments
+    if bytes.length() < packet + 16 { return out }
+    // 0x01 "vorbis", version (4), channels (1), rate (4).
+    if bytes.get(packet) != 1 || not audioTag(bytes, packet + 1, 118, 111, 114, 98) { return out }
+    if bytes.get(packet + 5) != 105 || bytes.get(packet + 6) != 115 { return out }
+    out.set(0, bytes.get(packet + 11))
+    out.set(1, audioU32(bytes, packet + 12))
+    return out
+}
+
+// Appends `frames * channels` samples decoded from `data` to `out`.
+fun audioDecodePcm(data: MemView, frames: Int, channels: Int, bits: Int, isFloat: Bool, out: Array<Float>) {
+    let count = frames * channels
+    if isFloat && bits == 32 {
+        for i in 0..count { out.push(data.loadF32(i * 4)) }
+        return
+    }
+    if bits == 8 {
+        for i in 0..count { out.push(((data.loadU8(i) - 128) as Float) / 128.0) }
+        return
+    }
+    if bits == 16 {
+        for i in 0..count {
+            var v = data.loadU8(i * 2) + data.loadU8(i * 2 + 1) * 256
+            if v >= 32768 { v = v - 65536 }
+            out.push((v as Float) / 32768.0)
+        }
+        return
+    }
+    if bits == 24 {
+        for i in 0..count {
+            var v = data.loadU8(i * 3) + data.loadU8(i * 3 + 1) * 256 + data.loadU8(i * 3 + 2) * 65536
+            if v >= 8388608 { v = v - 16777216 }
+            out.push((v as Float) / 8388608.0)
+        }
+        return
+    }
+    if bits == 32 {
+        for i in 0..count { out.push((data.loadI32(i * 4) as Float) / 2147483648.0) }
+    }
+}
+
+class AudioStream {
+    var kind: Int
+    var file: Int
+    var vf: MemView
+    var scratch: MemView
+    var sampleRate: Int
+    var channels: Int
+    var totalFrames: Int
+    var dataOffset: Int
+    var bitsPerSample: Int
+    var isFloat: Bool
+    var loopStart: Int
+    var loopEnd: Int
+    // The next frame read() returns.
+    var frame: Int
+
+    static fun closed() r: AudioStream {
+        return AudioStream {
+            kind: AUDIO_STREAM_NONE, file: 0, vf: memViewNull(), scratch: memViewNull(),
+            sampleRate: 0, channels: 0, totalFrames: 0, dataOffset: 0, bitsPerSample: 0, isFloat: false,
+            loopStart: -1, loopEnd: -1, frame: 0
+        }
+    }
+
+    fun isOpen() r: Bool {
+        return this.kind != AUDIO_STREAM_NONE
+    }
+}
+
+fun audioFileReadBytes(file: Int, scratch: MemView, offset: Int, count: Int) r: Array<Int> {
+    var bytes = Array<Int>()
+    if count <= 0 || count > scratch.size { return bytes }
+    if not audioFileSeek(file, offset) { return bytes }
+    var got = 0
+    // scratch holds at least count bytes (checked above).
+    unsafe { got = fread(scratch.address, 1, count, file) }
+    for i in 0..got { bytes.push(scratch.loadU8(i)) }
+    return bytes
+}
+
+fun audioFileSeek(file: Int, offset: Int) r: Bool {
+    if file == 0 || offset < 0 { return false }
+    var result = -1
+    unsafe { result = fseek(file, offset, AUDIO_SEEK_SET as Int32) as Int }
+    return result == 0
+}
+
+// Opens a WAV or Ogg Vorbis file for streaming (chosen by its magic).
+// Returns a closed stream when the file cannot be read.
+fun audioStreamOpen(path: String) r: AudioStream {
+    var stream = AudioStream.closed()
+    var file = 0
+    unsafe { file = fopen(path.toCString() as Int, "rb".toCString() as Int) }
+    if file == 0 { return stream }
+    let scratch = memViewAlloc(AUDIO_STREAM_SCRATCH_BYTES)
+    if scratch.isNull() {
+        unsafe { let _ = fclose(file) }
+        return stream
+    }
+    let head = audioFileReadBytes(file, scratch, 0, 512)
+    if head.length() >= 12 && audioTag(head, 0, 82, 73, 70, 70) && audioTag(head, 8, 87, 65, 86, 69) {
+        stream = audioStreamOpenWav(file, scratch)
+    } else if head.length() >= 28 && audioTag(head, 0, 79, 103, 103, 83) {
+        unsafe { let _ = fclose(file) }
+        stream = audioStreamOpenOgg(path, head, scratch)
+    } else {
+        unsafe { let _ = fclose(file) }
+    }
+    if not stream.isOpen() {
+        // The scratch block was not handed to a stream.
+        unsafe { memViewFree(scratch) }
+    }
+    return stream
+}
+
+fun audioStreamOpenWav(file: Int, scratch: MemView) r: AudioStream {
+    var stream = AudioStream.closed()
+    var offset = 12
+    var fmt = Array<Int>()
+    var dataOffset = -1
+    var dataBytes = 0
+    var loop = Array<Int>()
+    loop.push(-1)
+    loop.push(-1)
+    var chunks = 0
+    while chunks < 64 {
+        let header = audioFileReadBytes(file, scratch, offset, 8)
+        if header.length() < 8 { chunks = 64 } else {
+            let size = audioU32(header, 4)
+            if audioTag(header, 0, 102, 109, 116, 32) {
+                fmt = audioWavParseFmt(audioFileReadBytes(file, scratch, offset + 8, size))
+            } else if audioTag(header, 0, 100, 97, 116, 97) {
+                dataOffset = offset + 8
+                dataBytes = size
+            } else if audioTag(header, 0, 115, 109, 112, 108) && size <= 4096 {
+                loop = audioWavParseSmpl(audioFileReadBytes(file, scratch, offset + 8, size))
+            }
+            offset = offset + 8 + size + (size % 2)
+            chunks = chunks + 1
+        }
+    }
+    if fmt.length() < 5 || fmt.get(0) == 0 || dataOffset < 0 || fmt.get(1) <= 0 || fmt.get(4) <= 0 {
+        unsafe { let _ = fclose(file) }
+        return stream
+    }
+    let bits = fmt.get(3)
+    let floatData = fmt.get(0) == AUDIO_WAV_FORMAT_FLOAT
+    if not (bits == 8 || bits == 16 || bits == 24 || bits == 32) || (floatData && bits != 32) {
+        unsafe { let _ = fclose(file) }
+        return stream
+    }
+    stream.kind = AUDIO_STREAM_WAV
+    stream.file = file
+    stream.scratch = scratch
+    stream.channels = fmt.get(1)
+    stream.sampleRate = fmt.get(2)
+    stream.bitsPerSample = bits
+    stream.isFloat = floatData
+    stream.dataOffset = dataOffset
+    stream.totalFrames = dataBytes / fmt.get(4)
+    stream.loopStart = loop.get(0)
+    stream.loopEnd = loop.get(1)
+    if stream.loopEnd > stream.totalFrames { stream.loopEnd = stream.totalFrames }
+    return stream
+}
+
+fun audioStreamOpenOgg(path: String, head: Array<Int>, scratch: MemView) r: AudioStream {
+    var stream = AudioStream.closed()
+    let ident = audioOggParseIdent(head)
+    if ident.get(0) <= 0 || ident.get(1) <= 0 { return stream }
+    let vf = memViewAlloc(AUDIO_OGG_FILE_BYTES)
+    if vf.isNull() { return stream }
+    var opened = -1
+    // vf is AUDIO_OGG_FILE_BYTES, larger than OggVorbis_File.
+    unsafe { opened = ov_fopen(path.toCString() as Int, vf.address) as Int }
+    if opened != 0 {
+        unsafe { memViewFree(vf) }
+        return stream
+    }
+    var total = 0
+    unsafe { total = ov_pcm_total(vf.address, -1 as Int32) }
+    stream.kind = AUDIO_STREAM_OGG
+    stream.vf = vf
+    stream.scratch = scratch
+    stream.channels = ident.get(0)
+    stream.sampleRate = ident.get(1)
+    stream.bitsPerSample = 16
+    stream.totalFrames = total
+    if total < 0 { stream.totalFrames = 0 }
+    return stream
+}
+
+// Appends up to `frames` frames to `out`; returns how many were read
+// (0 at the end of the data).
+fun audioStreamRead(stream: AudioStream, frames: Int, out: Array<Float>) r: Int {
+    if not stream.isOpen() || frames <= 0 || stream.channels <= 0 { return 0 }
+    var remaining = stream.totalFrames - stream.frame
+    var want = frames
+    if want > remaining { want = remaining }
+    if want <= 0 { return 0 }
+    if stream.kind == AUDIO_STREAM_WAV {
+        let frameBytes = stream.channels * (stream.bitsPerSample / 8)
+        let maxFrames = stream.scratch.size / frameBytes
+        if want > maxFrames { want = maxFrames }
+        if not audioFileSeek(stream.file, stream.dataOffset + stream.frame * frameBytes) { return 0 }
+        var got = 0
+        // scratch holds want * frameBytes bytes (want <= maxFrames).
+        unsafe { got = fread(stream.scratch.address, 1, want * frameBytes, stream.file) }
+        let gotFrames = got / frameBytes
+        audioDecodePcm(stream.scratch, gotFrames, stream.channels, stream.bitsPerSample, stream.isFloat, out)
+        stream.frame = stream.frame + gotFrames
+        return gotFrames
+    }
+    // Ogg: ov_read fills at most one packet per call; loop until `want`.
+    let frameBytes = stream.channels * 2
+    let bitstreamSlot = stream.scratch.size - 8
+    let capacity = (bitstreamSlot / frameBytes) * frameBytes
+    var total = 0
+    var done = false
+    while not done && total < want {
+        var bytes = (want - total) * frameBytes
+        if bytes > capacity { bytes = capacity }
+        var got = 0
+        // The PCM range [0, bytes) and the bitstream int at bitstreamSlot are
+        // both inside scratch.
+        stream.scratch.checkRange(0, bytes)
+        stream.scratch.checkRange(bitstreamSlot, 4)
+        unsafe {
+            got = ov_read(stream.vf.address, stream.scratch.address, bytes as Int32, 0 as Int32, 2 as Int32, 1 as Int32,
+                stream.scratch.address + bitstreamSlot)
+        }
+        if got <= 0 {
+            done = true
+        } else {
+            let gotFrames = got / frameBytes
+            audioDecodePcm(stream.scratch, gotFrames, stream.channels, 16, false, out)
+            total = total + gotFrames
+        }
+    }
+    stream.frame = stream.frame + total
+    return total
+}
+
+fun audioStreamSeek(stream: AudioStream, frame: Int) r: Bool {
+    if not stream.isOpen() || frame < 0 || frame > stream.totalFrames { return false }
+    if stream.kind == AUDIO_STREAM_OGG {
+        var result = -1
+        unsafe { result = ov_pcm_seek(stream.vf.address, frame) as Int }
+        if result != 0 { return false }
+    }
+    stream.frame = frame
+    return true
+}
+
+fun audioStreamClose(stream: AudioStream) {
+    if stream.kind == AUDIO_STREAM_WAV && stream.file != 0 {
+        unsafe { let _ = fclose(stream.file) }
+    }
+    if stream.kind == AUDIO_STREAM_OGG && not stream.vf.isNull() {
+        // ov_clear closes the file ov_fopen opened; vf is this stream's block.
+        unsafe {
+            let _ = ov_clear(stream.vf.address)
+            memViewFree(stream.vf)
+        }
+    }
+    if not stream.scratch.isNull() {
+        // The scratch block belongs to this stream alone.
+        unsafe { memViewFree(stream.scratch) }
+    }
+    stream.kind = AUDIO_STREAM_NONE
+    stream.file = 0
+    stream.vf = memViewNull()
+    stream.scratch = memViewNull()
+}

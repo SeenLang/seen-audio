@@ -1,0 +1,32 @@
+// Minimal SDL3 platform helpers used by the package-owned audio runtime.
+
+extern "C" fun SDL_GetError() r: *Char
+
+// ptr must be null or a NUL-terminated string.
+unsafe fun cstr_to_string(ptr: *Char) r: String {
+    if ptr == null {
+        return ""
+    }
+
+    let base = ptr as Int
+    var text = ""
+    var offset = 0
+    while offset < 4096 {
+        var byteValue = ptr_deref_i8(base + offset) as Int
+        if byteValue == 0 {
+            return text
+        }
+        if byteValue < 0 {
+            byteValue = byteValue + 256
+        }
+        text = text + String.fromCharCode(byteValue)
+        offset = offset + 1
+    }
+
+    return text
+}
+
+// SDL's last error message, copied.
+fun sdl_error_string() r: String {
+    unsafe { return cstr_to_string(SDL_GetError()) }
+}

@@ -1,0 +1,131 @@
+import seen_mem.error.{seen_error_set}
+import seen_mem.memory.{MemView, memViewAlloc, memViewFree}
+
+// Shared audio helpers for package-owned audio bridges.
+
+import seen_audio.platform.linux.sdl3.{sdl_error_string}
+
+extern "C" fun SDL_OpenAudioDeviceStream(devid: UInt32, spec: *Void, callback: *Void, userdata: *Void) r: *Void
+extern "C" fun SDL_ResumeAudioStreamDevice(stream: *Void) r: Bool
+extern "C" fun SDL_PutAudioStreamData(stream: *Void, buf: *Void, len: Int) r: Bool
+extern "C" fun SDL_DestroyAudioStream(stream: *Void) r: Void
+extern "C" fun SDL_GetAudioStreamQueued(stream: *Void) r: Int32
+
+let SDL_AUDIO_F32: Int = 0x8120
+let SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK: UInt32 = 4294967295 as UInt32
+
+let SDL_AUDIO_SPEC_SIZE_BYTES = 12
+let SDL_AUDIO_SPEC_FORMAT_OFFSET = 0
+let SDL_AUDIO_SPEC_CHANNELS_OFFSET = 4
+let SDL_AUDIO_SPEC_FREQ_OFFSET = 8
+
+var g_seen_audio_stream: Int = 0
+
+fun allocAudioSpec(sampleRate: Int, channels: Int) r: MemView {
+    let spec = memViewAlloc(SDL_AUDIO_SPEC_SIZE_BYTES)
+    if spec.isNull() {
+        return spec
+    }
+
+    spec.storeI32(SDL_AUDIO_SPEC_FORMAT_OFFSET, SDL_AUDIO_F32)
+    spec.storeI32(SDL_AUDIO_SPEC_CHANNELS_OFFSET, channels)
+    spec.storeI32(SDL_AUDIO_SPEC_FREQ_OFFSET, sampleRate)
+    return spec
+}
+
+fun seen_audio_init(sampleRate: Int, channels: Int, bufferSize: Int) r: Int {
+    let _ = bufferSize
+
+    if g_seen_audio_stream != 0 {
+        let _ = seen_audio_destroy()
+    }
+
+    let spec = allocAudioSpec(sampleRate, channels)
+    if spec.isNull() {
+        seen_error_set(3, 1, "SDL audio init failed: unable to allocate audio spec")
+        return -1
+    }
+
+    // SDL copies the spec during the call; the stream it returns is owned
+    // here until seen_audio_destroy.
+    var stream: *Void = null
+    var resumed = false
+    unsafe {
+        stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, spec.address as *Void, null, null)
+        memViewFree(spec)
+    }
+    if stream == null {
+        seen_error_set(3, 1, "SDL audio init failed: " + sdl_error_string())
+        return -1
+    }
+
+    unsafe { resumed = SDL_ResumeAudioStreamDevice(stream) }
+    if not resumed {
+        seen_error_set(3, 2, "SDL audio resume failed: " + sdl_error_string())
+        unsafe { SDL_DestroyAudioStream(stream) }
+        return -1
+    }
+
+    g_seen_audio_stream = stream as Int
+    return 0
+}
+
+// buffer holds at least sampleCount f32 samples (checked).
+fun seen_audio_write_samples(buffer: MemView, sampleCount: Int) r: Int {
+    if g_seen_audio_stream == 0 {
+        return -1
+    }
+    if sampleCount <= 0 {
+        return 0
+    }
+
+    let byteCount = sampleCount * 4
+    buffer.checkRange(0, byteCount)
+    // g_seen_audio_stream is the live stream from seen_audio_init; SDL copies
+    // the samples before returning.
+    var written = false
+    unsafe { written = SDL_PutAudioStreamData(g_seen_audio_stream as *Void, buffer.address as *Void, byteCount) }
+    if written {
+        return 0
+    }
+
+    seen_error_set(3, 3, "SDL audio write failed: " + sdl_error_string())
+    return -1
+}
+
+// Frames of audio queued on the device and not yet played, or -1 when no
+// device is open.
+fun seen_audio_queued_frames(channels: Int) r: Int {
+    if g_seen_audio_stream == 0 || channels <= 0 {
+        return -1
+    }
+    var bytes = 0
+    unsafe { bytes = SDL_GetAudioStreamQueued(g_seen_audio_stream as *Void) as Int }
+    if bytes < 0 {
+        return -1
+    }
+    return bytes / (4 * channels)
+}
+
+// Blocks of `blockFrames` to mix now so the device holds about
+// `targetFrames` without running dry or piling up delay. Unknown queue
+// depth (-1) mixes one block, as a fixed-rate fallback.
+fun seen_audio_blocks_to_push(queuedFrames: Int, blockFrames: Int, targetFrames: Int, maxBlocks: Int) r: Int {
+    if blockFrames <= 0 { return 0 }
+    if queuedFrames < 0 { return 1 }
+    var blocks = 0
+    var queued = queuedFrames
+    while queued < targetFrames && blocks < maxBlocks {
+        queued = queued + blockFrames
+        blocks = blocks + 1
+    }
+    return blocks
+}
+
+fun seen_audio_destroy() r: Int {
+    if g_seen_audio_stream != 0 {
+        unsafe { SDL_DestroyAudioStream(g_seen_audio_stream as *Void) }
+        g_seen_audio_stream = 0
+    }
+    return 0
+}

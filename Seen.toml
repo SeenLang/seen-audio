@@ -2,12 +2,19 @@ manifest-version = 1
 
 [project]
 name = "seen_audio"
-version = "0.1.0"
+version = "0.1.1"
 language = "en"
-description = "Float audio mixer on SDL3 playback streams, and a WAV decoder"
+description = "Float audio mixer on SDL3 playback streams, streaming/spatial audio, and WAV/Ogg decoders"
 modules = [
     "src/wav.seen",
-    "src/mixer.seen"
+    "src/mixer.seen",
+    "src/platform/linux/sdl3.seen",
+    "src/runtime.seen",
+    "src/engine_wav.seen",
+    "src/stream.seen",
+    "src/spatial.seen",
+    "src/vorbis_packets.seen",
+    "src/engine_mixer.seen"
 ]
 license = "Apache-2.0"
 repository = "https://github.com/SeenLang/seen-audio"
@@ -21,9 +28,13 @@ assets = []
 capabilities = ["ffi", "file", "unsafe"]
 
 [dependencies]
+seen_math = { package = "seen/math", version = "^0.1.0", allow = ["ffi"] }
+seen_mem = { package = "seen/mem", version = "^0.1.0", allow = ["ffi", "unsafe"] }
 seen_sdl3 = { package = "seen/sdl3", version = "^0.1.0", allow = ["ffi", "native-link", "unsafe"] }
 
 [package-grants]
+"seen/math" = ["ffi"]
+"seen/mem" = ["ffi", "unsafe"]
 "seen/sdl3" = ["ffi", "native-link", "unsafe"]
 
 [native.dependencies]

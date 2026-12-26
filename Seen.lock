@@ -1,7 +1,69 @@
 version = 2
-manifest_sha256 = "055614b6fe5a8110ae91c2f8fb20544fe7110748499eaddfdd09ce1c131b8a55"
+manifest_sha256 = "07ff0159da0a98af0ea6b88a13e2bde8d164a00c4af9ed1843686773785550b5"
 
 [root]
 name = "seen_audio"
+version = "0.1.1"
+
+[[root.dependencies]]
+alias = "seen_math"
+package = "seen/math"
+registry_origin = "https://seen.yousef.codes/packages"
+requirement = "^0.1.0"
+resolved_version = "0.1.0"
+resolved_archive_sha256 = "bdbd78368a8361fa44b29e7efc07ee79503b41b73e5adb0edb0216dff836124c"
+allow = ["ffi"]
+
+[[root.dependencies]]
+alias = "seen_mem"
+package = "seen/mem"
+registry_origin = "https://seen.yousef.codes/packages"
+requirement = "^0.1.0"
+resolved_version = "0.1.0"
+resolved_archive_sha256 = "e72d8f364bbf2b7a17dd7eb0a130dc5d69fcc528d218afcc8ce757df57f955e1"
+allow = ["ffi", "unsafe"]
+
+[[root.dependencies]]
+alias = "seen_sdl3"
+package = "seen/sdl3"
+registry_origin = "https://seen.yousef.codes/packages"
+requirement = "^0.1.0"
+resolved_version = "0.1.0"
+resolved_archive_sha256 = "a883e2658c3995ec379408049bb6b426abce9cc8662b845871859890a5992f03"
+allow = ["ffi", "native-link", "unsafe"]
+
+[[packages]]
+package = "seen/math"
 version = "0.1.0"
+source = "hosted-registry"
+registry_origin = "https://seen.yousef.codes/packages"
+archive_sha256 = "bdbd78368a8361fa44b29e7efc07ee79503b41b73e5adb0edb0216dff836124c"
+target_path = "packages/seen/math/0.1.0/bdbd78368a8361fa44b29e7efc07ee79503b41b73e5adb0edb0216dff836124c/math-0.1.0.seenpkg.tgz"
+metadata_version = 783
+capabilities = ["ffi"]
+grants = ["ffi"]
+dependencies = []
+
+[[packages]]
+package = "seen/mem"
+version = "0.1.0"
+source = "hosted-registry"
+registry_origin = "https://seen.yousef.codes/packages"
+archive_sha256 = "e72d8f364bbf2b7a17dd7eb0a130dc5d69fcc528d218afcc8ce757df57f955e1"
+target_path = "packages/seen/mem/0.1.0/e72d8f364bbf2b7a17dd7eb0a130dc5d69fcc528d218afcc8ce757df57f955e1/mem-0.1.0.seenpkg.tgz"
+metadata_version = 783
+capabilities = ["ffi", "unsafe"]
+grants = ["ffi", "unsafe"]
+dependencies = []
+
+[[packages]]
+package = "seen/sdl3"
+version = "0.1.0"
+source = "hosted-registry"
+registry_origin = "https://seen.yousef.codes/packages"
+archive_sha256 = "a883e2658c3995ec379408049bb6b426abce9cc8662b845871859890a5992f03"
+target_path = "packages/seen/sdl3/0.1.0/a883e2658c3995ec379408049bb6b426abce9cc8662b845871859890a5992f03/sdl3-0.1.0.seenpkg.tgz"
+metadata_version = 783
+capabilities = ["ffi", "native-link", "unsafe"]
+grants = ["ffi", "native-link", "unsafe"]
 dependencies = []

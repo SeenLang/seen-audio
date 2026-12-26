@@ -1,0 +1,779 @@
+import seen_math.runtime.{seen_sqrt}
+import seen_mem.memory.{MemView, memViewAlloc, memViewFree, memViewNull}
+
+// Audio mixer for the HeartOn engine (E10).
+//
+// Every voice plays a source (an in-memory WavData or a streamed WAV/Ogg
+// file) through a small decoded window kept in playback order: when the
+// source reaches a voice's loop end it seeks to the loop start and keeps
+// appending, so loops are sample-exact and the resampler interpolates
+// across the seam with the right neighbours. Voices resample from their
+// source rate to the output rate with 4-point Catmull-Rom interpolation,
+// times their pitch. Gains ramp per frame: each voice has a fade, each bus
+// a volume fade, and the master a volume. Output goes to the device through
+// the Seen-owned audio bridge (seen_audio/src/runtime.seen).
+
+class SoundHandle {
+    var id: Int
+
+    static fun new(id: Int) r: SoundHandle {
+        return SoundHandle { id: id }
+    }
+
+    static fun invalid() r: SoundHandle {
+        return SoundHandle { id: -1 }
+    }
+
+    fun isValid() r: Bool {
+        return this.id >= 0
+    }
+}
+
+// A handle is slot + generation * SEEN_AUDIO_HANDLE_SLOTS, so a slot can be
+// reused without an old handle reaching its new voice.
+let SEEN_AUDIO_HANDLE_SLOTS = 1048576
+// Frames decoded from a source at a time.
+let SEEN_AUDIO_DECODE_CHUNK = 2048
+let SEEN_AUDIO_PITCH_MIN = 0.25
+let SEEN_AUDIO_PITCH_MAX = 4.0
+
+class MixerSound {
+    var wav: WavData
+    var stream: AudioStream
+    var sourceRate: Int
+    var sourceChannels: Int
+    var sourceFrames: Int
+    // Next source frame to decode.
+    var sourceFrame: Int
+    // Loop region [loopStart, loopEnd) in source frames, when looping.
+    var looping: Int
+    var loopStart: Int
+    var loopEnd: Int
+    // Decoded frames in playback order; window[0] is playback frame
+    // windowStart.
+    var window: Array<Float>
+    var windowStart: Int
+    var sourceEnded: Int
+    // Playback position (frames since the voice started) and its fraction.
+    var position: Int
+    var positionFrac: Float
+    var volume: Float
+    var pitch: Float
+    var pan: Float
+    var bus: Int
+    var fadeGain: Float
+    var fadeTarget: Float
+    var fadeStep: Float
+    var stopWhenFaded: Int
+    var generation: Int
+    var active: Int
+    // 1 for a voice the caller feeds with decoded samples (a film's sound):
+    // it waits in silence when starved and ends after feedEnd.
+    var fed: Int
+    // Where it comes from, when it has a place (spatial.seen).
+    var spatial: SpatialVoice
+
+    static fun idle() r: MixerSound {
+        return MixerSound {
+            wav: WavData.empty(), stream: AudioStream.closed(),
+            sourceRate: 0, sourceChannels: 1, sourceFrames: 0, sourceFrame: 0,
+            looping: 0, loopStart: 0, loopEnd: 0,
+            window: Array<Float>(), windowStart: 0, sourceEnded: 0,
+            position: 0, positionFrac: 0.0,
+            volume: 1.0, pitch: 1.0, pan: 0.0, bus: 0,
+            fadeGain: 1.0, fadeTarget: 1.0, fadeStep: 0.0, stopWhenFaded: 0,
+            generation: 0, active: 0, fed: 0, spatial: spatialVoiceNew()
+        }
+    }
+
+    static fun new(wav: WavData, volume: Float, looping: Int) r: MixerSound {
+        return MixerSound.pitched(wav, volume, 1.0, 0.0, looping)
+    }
+
+    static fun pitched(wav: WavData, volume: Float, pitch: Float, pan: Float, looping: Int) r: MixerSound {
+        var sound = MixerSound.idle()
+        var channels = wav.channels
+        if channels < 1 { channels = 1 }
+        let frames = wav.samples.length() / channels
+        sound.sourceRate = wav.sampleRate
+        sound.sourceChannels = channels
+        sound.sourceFrames = frames
+        sound.wav = wav
+        sound.looping = looping
+        sound.loopEnd = frames
+        sound.volume = volume
+        sound.pitch = seenAudioClamp(pitch, SEEN_AUDIO_PITCH_MIN, SEEN_AUDIO_PITCH_MAX)
+        sound.pan = seenAudioClamp(pan, -1.0, 1.0)
+        sound.active = 1
+        return sound
+    }
+
+    // A voice streaming `stream`, which it closes when it ends.
+    static fun streamed(stream: AudioStream, volume: Float, looping: Int) r: MixerSound {
+        var sound = MixerSound.idle()
+        sound.sourceRate = stream.sampleRate
+        sound.sourceChannels = stream.channels
+        sound.sourceFrames = stream.totalFrames
+        sound.looping = looping
+        sound.loopStart = 0
+        sound.loopEnd = stream.totalFrames
+        // A file's own loop points (a WAV smpl chunk) apply when looping.
+        if stream.loopStart >= 0 && stream.loopEnd > stream.loopStart {
+            sound.loopStart = stream.loopStart
+            sound.loopEnd = stream.loopEnd
+        }
+        sound.stream = stream
+        sound.volume = volume
+        sound.active = 1
+        return sound
+    }
+}
+
+class AudioBus {
+    var gain: Float
+    var target: Float
+    var step: Float
+
+    static fun new() r: AudioBus {
+        return AudioBus { gain: 1.0, target: 1.0, step: 0.0 }
+    }
+}
+
+fun seenAudioClamp(value: Float, lo: Float, hi: Float) r: Float {
+    if value < lo { return lo }
+    if value > hi { return hi }
+    return value
+}
+
+// Catmull-Rom through p1 (t = 0) and p2 (t = 1); exact on straight lines.
+fun seenAudioCatmullRom(p0: Float, p1: Float, p2: Float, p3: Float, t: Float) r: Float {
+    let a = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3
+    let b = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3
+    let c = -0.5 * p0 + 0.5 * p2
+    return ((a * t + b) * t + c) * t + p1
+}
+
+// The per-frame step that moves `from` to `to` in `seconds` at `rate`.
+fun seenAudioRampStep(from: Float, to: Float, seconds: Float, rate: Int) r: Float {
+    let frames = seconds * (rate as Float)
+    if frames < 1.0 { return to - from }
+    return (to - from) / frames
+}
+
+// One ramp step toward target, landing exactly on it.
+fun seenAudioRampNext(gain: Float, target: Float, step: Float) r: Float {
+    if step == 0.0 { return target }
+    let next = gain + step
+    if step > 0.0 && next >= target { return target }
+    if step < 0.0 && next <= target { return target }
+    return next
+}
+
+// Decodes source frames into the voice's window until it holds `frames`
+// frames past the current position, honouring its loop.
+fun seenAudioVoiceFill(sound: MixerSound, frames: Int) {
+    if sound.fed == 1 { return }
+    let channels = sound.sourceChannels
+    var guard = 0
+    while sound.sourceEnded == 0 && guard < 64 &&
+          sound.window.length() / channels - (sound.position - sound.windowStart) < frames {
+        guard = guard + 1
+        var end = sound.sourceFrames
+        if sound.looping == 1 { end = sound.loopEnd }
+        var count = end - sound.sourceFrame
+        if count > SEEN_AUDIO_DECODE_CHUNK { count = SEEN_AUDIO_DECODE_CHUNK }
+        if count <= 0 {
+            if sound.looping == 1 && sound.loopEnd > sound.loopStart {
+                sound.sourceFrame = sound.loopStart
+                if sound.stream.isOpen() {
+                    if not audioStreamSeek(sound.stream, sound.loopStart) { sound.sourceEnded = 1 }
+                }
+            } else {
+                sound.sourceEnded = 1
+            }
+        } else if sound.stream.isOpen() {
+            let got = audioStreamRead(sound.stream, count, sound.window)
+            if got <= 0 { sound.sourceEnded = 1 }
+            sound.sourceFrame = sound.sourceFrame + got
+        } else {
+            let base = sound.sourceFrame * channels
+            for i in 0..count * channels { sound.window.push(sound.wav.samples.get(base + i)) }
+            sound.sourceFrame = sound.sourceFrame + count
+        }
+    }
+}
+
+// Drops decoded frames more than one frame behind the position, in
+// chunk-sized steps.
+fun seenAudioVoiceTrim(sound: MixerSound) {
+    let channels = sound.sourceChannels
+    let drop = sound.position - 1 - sound.windowStart
+    if drop < SEEN_AUDIO_DECODE_CHUNK { return }
+    let windowFrames = sound.window.length() / channels
+    var kept = Array<Float>()
+    for i in drop * channels..windowFrames * channels { kept.push(sound.window.get(i)) }
+    sound.window = kept
+    sound.windowStart = sound.windowStart + drop
+}
+
+// Sample `channel` at window frame `frame`, clamped to the decoded range.
+fun seenAudioWindowSample(sound: MixerSound, frame: Int, channel: Int) r: Float {
+    let channels = sound.sourceChannels
+    let frames = sound.window.length() / channels
+    var f = frame
+    if f >= frames { f = frames - 1 }
+    if f < 0 { f = 0 }
+    if frames <= 0 { return 0.0 }
+    return sound.window.get(f * channels + channel)
+}
+
+// Audio kept queued on the device: enough to ride out a slow frame, little
+// enough that a sound starts within a few frames of being played.
+let SEEN_AUDIO_TARGET_QUEUED_SECONDS = 0.07
+
+class AudioMixer {
+    var sounds: Array<MixerSound>
+    var buses: Array<AudioBus>
+    var masterVolume: Float
+    var nextId: Int
+    var outputBuffer: Array<Float>
+    var outputBufferSize: Int
+    var sampleRate: Int
+    var channels: Int
+    var initialized: Int
+    // The mixed block as 32-bit floats for the device; Seen floats are wider.
+    var deviceBuffer: MemView
+    // Who hears the voices that have places, and the room around them: none
+    // when its list is empty.
+    var listener: SpatialListener
+    var rooms: Array<SpatialRoom>
+    var roomInput: Array<Float>
+
+    static fun new() r: AudioMixer {
+        var buses = Array<AudioBus>()
+        buses.push(AudioBus.new())
+        return AudioMixer {
+            sounds: Array<MixerSound>(),
+            buses: buses,
+            masterVolume: 1.0,
+            nextId: 0,
+            outputBuffer: Array<Float>(),
+            outputBufferSize: 0,
+            sampleRate: 0,
+            channels: 0,
+            initialized: 0,
+            deviceBuffer: memViewNull(),
+            listener: spatialListenerNew(),
+            rooms: Array<SpatialRoom>(),
+            roomInput: Array<Float>()
+        }
+    }
+
+    // An in-memory sound at a place (metres, the engine's axes), in stereo
+    // for headphones. Full loudness within `near` metres of it.
+    fun playAt(wav: WavData, volume: Float, x: Float, y: Float, z: Float, near: Float, looping: Int, bus: Int) r: SoundHandle {
+        var sound = MixerSound.new(wav, volume, looping)
+        sound.bus = this.validBus(bus)
+        let handle = this.startVoice(sound)
+        let _ = this.placeVoice(handle, x, y, z, near)
+        return handle
+    }
+
+    // Gives any voice a place, a streamed or a fed one too.
+    fun placeVoice(handle: SoundHandle, x: Float, y: Float, z: Float, near: Float) r: Bool {
+        let slot = this.slotOf(handle)
+        if slot < 0 { return false }
+        ref sound = this.sounds[slot]
+        sound.spatial.on = true
+        sound.spatial.x = x
+        sound.spatial.y = y
+        sound.spatial.z = z
+        sound.spatial.near = near
+        if not (near > 0.01) { sound.spatial.near = 0.01 }
+        return true
+    }
+
+    // Moves a voice that has a place; its velocity (m/s) only shifts pitch.
+    fun moveVoice(handle: SoundHandle, x: Float, y: Float, z: Float, velX: Float, velY: Float, velZ: Float) r: Bool {
+        let slot = this.slotOf(handle)
+        if slot < 0 { return false }
+        ref sound = this.sounds[slot]
+        sound.spatial.x = x
+        sound.spatial.y = y
+        sound.spatial.z = z
+        sound.spatial.velX = velX
+        sound.spatial.velY = velY
+        sound.spatial.velZ = velZ
+        return true
+    }
+
+    // 0 nothing in the way, 1 a wall; and how fast it fades with distance (1
+    // as in open air, 0 not at all).
+    fun shapeVoice(handle: SoundHandle, occlusion: Float, rolloff: Float) r: Bool {
+        let slot = this.slotOf(handle)
+        if slot < 0 { return false }
+        ref sound = this.sounds[slot]
+        sound.spatial.occlusion = seenAudioClamp(occlusion, 0.0, 1.0)
+        sound.spatial.rolloff = seenAudioClamp(rolloff, 0.0, 10.0)
+        return true
+    }
+
+    // Who hears: a place, unit vectors right, up and ahead, and a velocity.
+    fun setListener(place: Array<Float>, right: Array<Float>, up: Array<Float>, ahead: Array<Float>, velocity: Array<Float>) {
+        if place.length() != 3 || right.length() != 3 || up.length() != 3 || ahead.length() != 3 || velocity.length() != 3 { return }
+        this.listener.x = place.get(0)
+        this.listener.y = place.get(1)
+        this.listener.z = place.get(2)
+        this.listener.right = right.clone()
+        this.listener.up = up.clone()
+        this.listener.ahead = ahead.clone()
+        this.listener.velX = velocity.get(0)
+        this.listener.velY = velocity.get(1)
+        this.listener.velZ = velocity.get(2)
+    }
+
+    // A room around the listener for the voices that have places: how many
+    // metres across, how long its sound lasts, how soft its walls are and
+    // how much of it is heard (both 0 to 1). `wet` 0 takes it away.
+    fun setRoom(metres: Float, seconds: Float, softness: Float, wet: Float) {
+        this.rooms = Array<SpatialRoom>()
+        if wet > 0.0 && this.sampleRate > 0 { this.rooms.push(spatialRoomNew(metres, seconds, softness, wet, this.sampleRate)) }
+    }
+
+    // Sets the format and block size and opens the device.
+    fun init(sampleRate: Int, channels: Int, bufferSize: Int) {
+        this.configure(sampleRate, channels, bufferSize)
+        this.deviceBuffer = memViewAlloc(this.outputBufferSize * 4)
+        let result = seen_audio_init(sampleRate, channels, bufferSize)
+        if result == 0 && not this.deviceBuffer.isNull() {
+            this.initialized = 1
+        }
+    }
+
+    // The format and block size alone, without a device (tests mix blocks
+    // this way).
+    fun configure(sampleRate: Int, channels: Int, bufferSize: Int) {
+        this.sampleRate = sampleRate
+        this.channels = channels
+        this.outputBufferSize = bufferSize * channels
+        this.outputBuffer = Array<Float>()
+        for i in 0..this.outputBufferSize {
+            this.outputBuffer.push(0.0)
+        }
+    }
+
+    // Puts a voice in a free slot (or a new one) and returns its handle.
+    fun startVoice(sound: MixerSound) r: SoundHandle {
+        var slot = -1
+        for i in 0..this.sounds.length() {
+            if slot < 0 && this.sounds.get(i).active == 0 { slot = i }
+        }
+        var generation = 0
+        if slot < 0 {
+            slot = this.sounds.length()
+            this.sounds.push(sound)
+        } else {
+            generation = (this.sounds.get(slot).generation + 1) % 2048
+            this.sounds.set(slot, sound)
+        }
+        ref placed = this.sounds[slot]
+        placed.generation = generation
+        this.nextId = this.sounds.length()
+        return SoundHandle.new(slot + generation * SEEN_AUDIO_HANDLE_SLOTS)
+    }
+
+    // The slot of a live handle, or -1.
+    fun slotOf(handle: SoundHandle) r: Int {
+        if handle.id < 0 { return -1 }
+        let slot = handle.id % SEEN_AUDIO_HANDLE_SLOTS
+        let generation = handle.id / SEEN_AUDIO_HANDLE_SLOTS
+        if slot >= this.sounds.length() { return -1 }
+        if this.sounds.get(slot).active == 0 || this.sounds.get(slot).generation != generation { return -1 }
+        return slot
+    }
+
+    fun play(wav: WavData, volume: Float, looping: Int) r: SoundHandle {
+        return this.startVoice(MixerSound.new(wav, volume, looping))
+    }
+
+    // An in-memory sound on `bus`, with pitch and pan.
+    fun playOn(wav: WavData, volume: Float, pitch: Float, pan: Float, looping: Int, bus: Int) r: SoundHandle {
+        var sound = MixerSound.pitched(wav, volume, pitch, pan, looping)
+        sound.bus = this.validBus(bus)
+        return this.startVoice(sound)
+    }
+
+    // Streams a WAV or Ogg Vorbis file from disk on `bus`. Looping uses the
+    // file's loop points when it has them (WAV smpl), else the whole file.
+    fun playStream(path: String, volume: Float, looping: Int, bus: Int) r: SoundHandle {
+        let stream = audioStreamOpen(path)
+        if not stream.isOpen() { return SoundHandle.invalid() }
+        if stream.sampleRate <= 0 || stream.channels <= 0 || stream.totalFrames <= 0 {
+            audioStreamClose(stream)
+            return SoundHandle.invalid()
+        }
+        var sound = MixerSound.streamed(stream, volume, looping)
+        sound.bus = this.validBus(bus)
+        return this.startVoice(sound)
+    }
+
+    // A voice fed with decoded samples (feed/feedEnd) at `sampleRate`.
+    fun playFed(sampleRate: Int, channels: Int, volume: Float, bus: Int) r: SoundHandle {
+        if sampleRate <= 0 || channels < 1 { return SoundHandle.invalid() }
+        var sound = MixerSound.idle()
+        sound.fed = 1
+        sound.sourceRate = sampleRate
+        sound.sourceChannels = channels
+        sound.volume = volume
+        sound.bus = this.validBus(bus)
+        sound.active = 1
+        return this.startVoice(sound)
+    }
+
+    // Appends interleaved samples to a fed voice.
+    fun feed(handle: SoundHandle, samples: Array<Float>) {
+        let slot = this.slotOf(handle)
+        if slot < 0 { return }
+        ref sound = this.sounds[slot]
+        if sound.fed == 0 || sound.sourceEnded == 1 { return }
+        for i in 0..samples.length() { sound.window.push(samples.get(i)) }
+        sound.sourceFrames = sound.sourceFrames + samples.length() / sound.sourceChannels
+    }
+
+    // No more samples: the voice ends once it has played what it holds.
+    fun feedEnd(handle: SoundHandle) {
+        let slot = this.slotOf(handle)
+        if slot < 0 { return }
+        ref sound = this.sounds[slot]
+        if sound.fed == 1 { sound.sourceEnded = 1 }
+    }
+
+    // Frames a fed voice holds that it has not played yet.
+    fun fedBacklog(handle: SoundHandle) r: Int {
+        let slot = this.slotOf(handle)
+        if slot < 0 { return 0 }
+        let sound = this.sounds.get(slot)
+        let held = sound.window.length() / sound.sourceChannels - (sound.position - sound.windowStart)
+        if held < 0 { return 0 }
+        return held
+    }
+
+    fun isPlaying(handle: SoundHandle) r: Bool {
+        return this.slotOf(handle) >= 0
+    }
+
+    // Seconds of the voice's source heard so far: frames mixed, less what
+    // waits in the device queue.
+    fun playedSeconds(handle: SoundHandle) r: Float {
+        let slot = this.slotOf(handle)
+        if slot < 0 { return 0.0 }
+        let rate = this.sounds.get(slot).sourceRate
+        if rate <= 0 { return 0.0 }
+        let mixed = ((this.sounds.get(slot).position as Float) + this.sounds.get(slot).positionFrac) / (rate as Float)
+        var queued = 0.0
+        if this.initialized == 1 && this.sampleRate > 0 {
+            queued = (seen_audio_queued_frames(this.channels) as Float) / (this.sampleRate as Float)
+        }
+        if mixed < queued { return 0.0 }
+        return mixed - queued
+    }
+
+    fun playTransient(wav: WavData, volume: Float) {
+        this.playTransientPitched(wav, volume, 1.0, 0.0)
+    }
+
+    // One-shot cue with per-voice pitch multiplier and stereo pan (-1..+1).
+    fun playTransientPitched(wav: WavData, volume: Float, pitch: Float, pan: Float) {
+        let _ = this.startVoice(MixerSound.pitched(wav, volume, pitch, pan, 0))
+    }
+
+    fun stop(handle: SoundHandle) {
+        let slot = this.slotOf(handle)
+        if slot < 0 { return }
+        this.endVoice(slot)
+    }
+
+    fun endVoice(slot: Int) {
+        ref sound = this.sounds[slot]
+        sound.active = 0
+        if sound.stream.isOpen() { audioStreamClose(sound.stream) }
+        sound.window = Array<Float>()
+    }
+
+    fun setVolume(handle: SoundHandle, volume: Float) {
+        let slot = this.slotOf(handle)
+        if slot < 0 { return }
+        ref sound = this.sounds[slot]
+        sound.volume = volume
+    }
+
+    fun setPitch(handle: SoundHandle, pitch: Float) {
+        let slot = this.slotOf(handle)
+        if slot < 0 { return }
+        ref sound = this.sounds[slot]
+        sound.pitch = seenAudioClamp(pitch, SEEN_AUDIO_PITCH_MIN, SEEN_AUDIO_PITCH_MAX)
+    }
+
+    fun setPan(handle: SoundHandle, pan: Float) {
+        let slot = this.slotOf(handle)
+        if slot < 0 { return }
+        ref sound = this.sounds[slot]
+        sound.pan = seenAudioClamp(pan, -1.0, 1.0)
+    }
+
+    // Loop region [startFrame, endFrame) in source frames. It takes effect
+    // the next time the decoder reaches the end of the region.
+    fun setLoopPoints(handle: SoundHandle, startFrame: Int, endFrame: Int) r: Bool {
+        let slot = this.slotOf(handle)
+        if slot < 0 { return false }
+        ref sound = this.sounds[slot]
+        if startFrame < 0 || endFrame <= startFrame || endFrame > sound.sourceFrames { return false }
+        sound.looping = 1
+        sound.loopStart = startFrame
+        sound.loopEnd = endFrame
+        return true
+    }
+
+    // Fades the voice's gain (on top of its volume) to `target` over
+    // `seconds`; stops it there when `stopAtEnd` is 1.
+    fun fadeTo(handle: SoundHandle, target: Float, seconds: Float, stopAtEnd: Int) {
+        let slot = this.slotOf(handle)
+        if slot < 0 { return }
+        let rate = this.sampleRate
+        ref sound = this.sounds[slot]
+        sound.fadeTarget = seenAudioClamp(target, 0.0, 4.0)
+        sound.fadeStep = seenAudioRampStep(sound.fadeGain, sound.fadeTarget, seconds, rate)
+        // No duration: the new gain applies from the next frame mixed.
+        if seconds <= 0.0 { sound.fadeGain = sound.fadeTarget }
+        sound.stopWhenFaded = stopAtEnd
+    }
+
+    // A new bus (gain 1); returns its index. Bus 0 always exists.
+    fun createBus() r: Int {
+        this.buses.push(AudioBus.new())
+        return this.buses.length() - 1
+    }
+
+    fun validBus(bus: Int) r: Int {
+        if bus < 0 || bus >= this.buses.length() { return 0 }
+        return bus
+    }
+
+    fun setBusVolume(bus: Int, volume: Float, seconds: Float) {
+        if bus < 0 || bus >= this.buses.length() { return }
+        let rate = this.sampleRate
+        ref b = this.buses[bus]
+        b.target = seenAudioClamp(volume, 0.0, 4.0)
+        b.step = seenAudioRampStep(b.gain, b.target, seconds, rate)
+        if seconds <= 0.0 { b.gain = b.target }
+    }
+
+    fun busVolume(bus: Int) r: Float {
+        if bus < 0 || bus >= this.buses.length() { return 0.0 }
+        return this.buses.get(bus).gain
+    }
+
+    fun setMasterVolume(volume: Float) {
+        this.masterVolume = volume
+    }
+
+    fun getMasterVolume() r: Float {
+        return this.masterVolume
+    }
+
+    fun activeSoundCount() r: Int {
+        var count = 0
+        for i in 0..this.sounds.length() {
+            if this.sounds.get(i).active == 1 { count = count + 1 }
+        }
+        return count
+    }
+
+    // Keeps the device fed in real time: mixes whole blocks until about
+    // SEEN_AUDIO_TARGET_QUEUED_SECONDS of audio is queued. The frame rate no
+    // longer decides how fast sounds play, so a fast game does not pile up
+    // delay and a slow one does not run the device dry.
+    fun update() {
+        if this.initialized == 0 { return }
+        let blockFrames = this.outputBufferSize / this.channels
+        let target = ((this.sampleRate as Float) * SEEN_AUDIO_TARGET_QUEUED_SECONDS) as Int
+        let blocks = seen_audio_blocks_to_push(seen_audio_queued_frames(this.channels), blockFrames, target, 4)
+        for block in 0..blocks {
+            this.mixBlock()
+            this.deviceBuffer.storeFloatsF32(0, this.outputBuffer)
+            seen_audio_write_samples(this.deviceBuffer, this.outputBufferSize)
+        }
+    }
+
+    // Mixes one block of every active voice into the output buffer.
+    fun mixBlock() {
+        for i in 0..this.outputBufferSize {
+            this.outputBuffer.set(i, 0.0)
+        }
+        var outChannels = this.channels
+        if outChannels < 1 { outChannels = 1 }
+        let bufFrames = this.outputBufferSize / outChannels
+        if bufFrames <= 0 { return }
+        let outRate = this.sampleRate
+        // Each bus's gain at every frame of this block.
+        var busGains = Array<Float>()
+        for b in 0..this.buses.length() {
+            var gain = this.buses.get(b).gain
+            let target = this.buses.get(b).target
+            let step = this.buses.get(b).step
+            for f in 0..bufFrames {
+                busGains.push(gain)
+                gain = seenAudioRampNext(gain, target, step)
+            }
+            ref bus = this.buses[b]
+            bus.gain = gain
+        }
+        let master = this.masterVolume
+        this.roomInput = Array<Float>()
+        for f in 0..bufFrames { this.roomInput.push(0.0) }
+        for si in 0..this.sounds.length() {
+            if this.sounds.get(si).active == 1 {
+                if this.mixVoice(si, bufFrames, outChannels, outRate, master, busGains) {
+                    this.endVoice(si)
+                }
+            }
+        }
+        if this.rooms.length() > 0 && outChannels == 2 {
+            spatialRoomMix(this.rooms[0], this.roomInput, this.outputBuffer, bufFrames)
+        }
+        // Soft-knee master limiter: 1:1 transparent below 0.85, smoothly rounds
+        // peaks approaching 1.0 instead of harsh digital hard-clipping.
+        for i2 in 0..this.outputBufferSize {
+            var val = this.outputBuffer.get(i2)
+            if val > 0.85 {
+                let excess = val - 0.85
+                val = 0.85 + 0.15 * (excess / (0.15 + excess))
+            } else if val < -0.85 {
+                let excess = -val - 0.85
+                val = -(0.85 + 0.15 * (excess / (0.15 + excess)))
+            }
+            this.outputBuffer.set(i2, val)
+        }
+    }
+
+    // Mixes voice `si` into the block; true when it has finished.
+    fun mixVoice(si: Int, bufFrames: Int, outChannels: Int, outRate: Int, master: Float, busGains: Array<Float>) r: Bool {
+        var mixed = Array<Float>()
+        for i in 0..bufFrames * outChannels { mixed.push(0.0) }
+        let placed = outChannels == 2 && this.sounds.get(si).spatial.on
+        var doppler = 1.0
+        if placed { doppler = spatialDoppler(this.sounds.get(si).spatial, this.listener) }
+        // One channel, to be given its place afterwards.
+        var lone = Array<Float>()
+        if placed {
+            for i in 0..bufFrames { lone.push(0.0) }
+        }
+        ref sound = this.sounds[si]
+        let srcChannels = sound.sourceChannels
+        if srcChannels < 1 || (sound.sourceFrames <= 0 && sound.fed == 0) { return true }
+        var step = sound.pitch * doppler
+        if outRate > 0 && sound.sourceRate > 0 {
+            step = sound.pitch * doppler * (sound.sourceRate as Float) / (outRate as Float)
+        }
+        seenAudioVoiceFill(sound, (((bufFrames as Float) * step) as Int) + 4)
+        let busBase = sound.bus * bufFrames
+        // Balance law: centre is unity and panning only attenuates the far
+        // side, down to half at full pan.
+        var leftPan = 1.0
+        var rightPan = 1.0
+        if outChannels == 2 {
+            if sound.pan > 0.0 { leftPan = 1.0 - 0.5 * sound.pan }
+            if sound.pan < 0.0 { rightPan = 1.0 + 0.5 * sound.pan }
+        }
+        var finished = false
+        for bf in 0..bufFrames {
+            if not finished {
+                let frame = sound.position - sound.windowStart
+                let windowFrames = sound.window.length() / srcChannels
+                if frame >= windowFrames && sound.sourceEnded == 1 {
+                    finished = true
+                } else if sound.fed == 1 && sound.sourceEnded == 0 && frame + 2 >= windowFrames {
+                    // Starved: wait in silence for the next feed.
+                } else {
+                    let gain = sound.volume * sound.fadeGain * busGains.get(busBase + bf) * master
+                    let t = sound.positionFrac
+                    for ch in 0..outChannels {
+                        var srcCh = ch
+                        if srcCh >= srcChannels { srcCh = srcChannels - 1 }
+                        let sample = seenAudioCatmullRom(
+                            seenAudioWindowSample(sound, frame - 1, srcCh),
+                            seenAudioWindowSample(sound, frame, srcCh),
+                            seenAudioWindowSample(sound, frame + 1, srcCh),
+                            seenAudioWindowSample(sound, frame + 2, srcCh), t)
+                        var channelGain = gain
+                        if outChannels == 2 {
+                            if ch == 0 { channelGain = gain * leftPan } else { channelGain = gain * rightPan }
+                        }
+                        if placed {
+                            lone.set(bf, lone.get(bf) + sample * gain * 0.5)
+                        } else {
+                            mixed.set(bf * outChannels + ch, sample * channelGain)
+                        }
+                    }
+                    let advanced = sound.positionFrac + step
+                    let whole = advanced as Int
+                    sound.position = sound.position + whole
+                    sound.positionFrac = advanced - (whole as Float)
+                    sound.fadeGain = seenAudioRampNext(sound.fadeGain, sound.fadeTarget, sound.fadeStep)
+                    if sound.stopWhenFaded == 1 && sound.fadeGain == sound.fadeTarget {
+                        finished = true
+                    }
+                }
+            }
+        }
+        seenAudioVoiceTrim(sound)
+        if placed {
+            spatialMix(sound.spatial, this.listener, lone, mixed, bufFrames, outRate)
+            if this.rooms.length() > 0 {
+                // A room answers evenly, so it fades less with distance.
+                let far = spatialDirection(sound.spatial, this.listener).get(3)
+                let share = seen_sqrt(spatialLoudness(far, sound.spatial.near, sound.spatial.rolloff)) * (1.0 - 0.5 * sound.spatial.occlusion)
+                for i in 0..bufFrames { this.roomInput.set(i, this.roomInput.get(i) + lone.get(i) * share) }
+            }
+        }
+        for i in 0..mixed.length() {
+            this.outputBuffer.set(i, this.outputBuffer.get(i) + mixed.get(i))
+        }
+        return finished
+    }
+
+    // Frees the decoded windows of finished voices. Slots stay, so handles
+    // keep their meaning.
+    fun compact() {
+        for i in 0..this.sounds.length() {
+            if this.sounds.get(i).active != 1 {
+                ref sound = this.sounds[i]
+                sound.window = Array<Float>()
+                sound.wav = WavData.empty()
+            }
+        }
+    }
+
+    fun stopAll() {
+        for i in 0..this.sounds.length() {
+            if this.sounds.get(i).active == 1 { this.endVoice(i) }
+        }
+    }
+
+    fun destroy() {
+        this.stopAll()
+        if this.initialized == 1 {
+            seen_audio_destroy()
+            this.initialized = 0
+        }
+        if not this.deviceBuffer.isNull() {
+            // The mixer holds the only view of this block.
+            unsafe { memViewFree(this.deviceBuffer) }
+            this.deviceBuffer = memViewNull()
+        }
+        this.sounds = Array<MixerSound>()
+        this.outputBuffer = Array<Float>()
+        this.masterVolume = 0.0
+        this.nextId = 0
+    }
+}

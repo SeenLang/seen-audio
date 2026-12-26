@@ -1,0 +1,333 @@
+import seen_math.runtime.{seen_cos, seen_sin, seen_sqrt}
+// Sound that comes from a place (phase 8), for headphones.
+//
+// Each ear hears a source through a round head (Brown and Duda, "A
+// structural model for binaural sound synthesis", 1998): later on the far
+// side, duller there because the head is in the way, and with the outer ear's
+// short echoes, which move with height. No measured responses are needed.
+// Distance makes it quieter, air and walls take its high notes, and its speed
+// along the line to the listener shifts its pitch. A room can be put around
+// the listener: eight delay lines that feed one another.
+//
+// Axes: x right, y up, z ahead, metres.
+
+let SPATIAL_SOUND_SPEED = 343.0
+let SPATIAL_HEAD_RADIUS = 0.0875
+// The head's shadow: least gain up there, and the angle it is least at.
+let SPATIAL_SHADOW_LEAST = 0.1
+let SPATIAL_SHADOW_ANGLE = 2.6179938779914944
+let SPATIAL_ECHOES = 5
+let SPATIAL_HISTORY = 256
+let SPATIAL_ROOM_LINES = 8
+let SPATIAL_PI = 3.141592653589793
+
+// How one ear hears a block: the delay in frames, the shadow's high-note
+// gain, and the loudness.
+struct SpatialEar {
+    delay: Float
+    shadow: Float
+    gain: Float
+}
+
+class SpatialVoice {
+    var on: Bool
+    var x: Float
+    var y: Float
+    var z: Float
+    var velX: Float
+    var velY: Float
+    var velZ: Float
+    // Full loudness up to `near` metres, then falling with distance times
+    // `rolloff` (1 as in open air).
+    var near: Float
+    var rolloff: Float
+    // 0 nothing in the way, 1 a wall.
+    var occlusion: Float
+    // What it sounds like now; blocks glide from here to their targets.
+    var fresh: Bool
+    var delays: Array<Float>
+    var shadows: Array<Float>
+    var gains: Array<Float>
+    var dull: Float
+    // Filter memories: the dulling, then each ear's shadow in and out.
+    var dullState: Float
+    var shadowIn: Array<Float>
+    var shadowOut: Array<Float>
+    var history: Array<Float>
+    var at: Int
+}
+
+class SpatialListener {
+    var x: Float
+    var y: Float
+    var z: Float
+    var velX: Float
+    var velY: Float
+    var velZ: Float
+    // Unit vectors to the right, up and ahead.
+    var right: Array<Float>
+    var up: Array<Float>
+    var ahead: Array<Float>
+}
+
+class SpatialRoom {
+    // How much of it is heard, and the sound sent into it this block.
+    var wet: Float
+    var feedback: Float
+    var damping: Float
+    var lines: Array<Float>
+    var starts: Array<Int>
+    var lengths: Array<Int>
+    var places: Array<Int>
+    var low: Array<Float>
+}
+
+fun spatialListenerNew() r: SpatialListener {
+    return SpatialListener { x: 0.0, y: 0.0, z: 0.0, velX: 0.0, velY: 0.0, velZ: 0.0, right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], ahead: [0.0, 0.0, 1.0] }
+}
+
+fun spatialVoiceNew() r: SpatialVoice {
+    return SpatialVoice {
+        on: false, x: 0.0, y: 0.0, z: 0.0, velX: 0.0, velY: 0.0, velZ: 0.0, near: 1.0, rolloff: 1.0, occlusion: 0.0, fresh: true,
+        delays: [0.0, 0.0], shadows: [1.0, 1.0], gains: [0.0, 0.0], dull: 1.0, dullState: 0.0, shadowIn: [0.0, 0.0], shadowOut: [0.0, 0.0],
+        history: Array<Float>(), at: 0
+    }
+}
+
+fun spatialWithin(v: Float, low: Float, high: Float) r: Float {
+    if v > high { return high }
+    if v > low { return v }
+    return low
+}
+
+// The angle whose cosine is c, to within 0.0001 (Hastings).
+fun spatialAngle(c: Float) r: Float {
+    let v = spatialWithin(c, -1.0, 1.0)
+    var a = v
+    if a < 0.0 { a = 0.0 - a }
+    let angle = seen_sqrt(1.0 - a) * (1.5707288 + a * (-0.2121144 + a * (0.0742610 - 0.0187293 * a)))
+    if v < 0.0 { return SPATIAL_PI - angle }
+    return angle
+}
+
+// From the listener to the voice in the listener's own axes: right, up,
+// ahead (unit length) and how far.
+fun spatialDirection(voice: SpatialVoice, listener: SpatialListener) r: Array<Float> {
+    let dx = voice.x - listener.x
+    let dy = voice.y - listener.y
+    let dz = voice.z - listener.z
+    let far = seen_sqrt(dx * dx + dy * dy + dz * dz)
+    if far < 0.001 { return [0.0, 0.0, 1.0, 0.001] }
+    return [
+        (dx * listener.right.get(0) + dy * listener.right.get(1) + dz * listener.right.get(2)) / far,
+        (dx * listener.up.get(0) + dy * listener.up.get(1) + dz * listener.up.get(2)) / far,
+        (dx * listener.ahead.get(0) + dy * listener.ahead.get(1) + dz * listener.ahead.get(2)) / far,
+        far
+    ]
+}
+
+// Pitch of a moving voice, 1 at rest. Nothing goes faster than sound here.
+fun spatialDoppler(voice: SpatialVoice, listener: SpatialListener) r: Float {
+    let dx = voice.x - listener.x
+    let dy = voice.y - listener.y
+    let dz = voice.z - listener.z
+    let far = seen_sqrt(dx * dx + dy * dy + dz * dz)
+    if far < 0.001 { return 1.0 }
+    let most = SPATIAL_SOUND_SPEED * 0.6
+    let source = spatialWithin((voice.velX * dx + voice.velY * dy + voice.velZ * dz) / far, 0.0 - most, most)
+    let hearer = spatialWithin((listener.velX * dx + listener.velY * dy + listener.velZ * dz) / far, 0.0 - most, most)
+    return (SPATIAL_SOUND_SPEED + hearer) / (SPATIAL_SOUND_SPEED + source)
+}
+
+// How the ear on one side (-1 left, 1 right) hears a voice from this
+// direction at `far` metres.
+fun spatialEarAt(direction: Array<Float>, side: Float, loudness: Float, rate: Float) r: SpatialEar {
+    let angle = spatialAngle(direction.get(0) * side)
+    let half = SPATIAL_PI * 0.5
+    let crossing = SPATIAL_HEAD_RADIUS / SPATIAL_SOUND_SPEED
+    // Straight to the ear on its own side, round the head on the other.
+    var late = 0.0 - crossing * seen_cos(angle)
+    if angle > half { late = crossing * (angle - half) }
+    let least = SPATIAL_SHADOW_LEAST
+    let shadow = (1.0 + least * 0.5) + (1.0 - least * 0.5) * seen_cos(angle / SPATIAL_SHADOW_ANGLE * SPATIAL_PI)
+    // Close by, the nearer ear is nearer by a real share of the way.
+    let far = direction.get(3)
+    var earFar = far - SPATIAL_HEAD_RADIUS * direction.get(0) * side
+    if earFar < 0.05 { earFar = 0.05 }
+    let nearer = spatialWithin(far / earFar, 0.5, 2.0)
+    return SpatialEar { delay: (late + crossing) * rate, shadow: shadow, gain: loudness * nearer }
+}
+
+// Loudness at a distance: 1 within `near`.
+fun spatialLoudness(far: Float, near: Float, rolloff: Float) r: Float {
+    if far <= near { return 1.0 }
+    return near / (near + rolloff * (far - near))
+}
+
+// A value of the past, `back` frames ago (0 the newest), between frames too.
+fun spatialPast(voice: SpatialVoice, back: Float) r: Float {
+    let whole = back as Int
+    let part = back - (whole as Float)
+    let newest = voice.at + SPATIAL_HISTORY - 1
+    return voice.history.get((newest - whole) % SPATIAL_HISTORY) * (1.0 - part)
+        + voice.history.get((newest - whole - 1) % SPATIAL_HISTORY) * part
+}
+
+// Puts `input` (one channel) at the voice's place and adds it to `out`
+// (left and right in turn), `frames` long.
+fun spatialMix(voice: SpatialVoice, listener: SpatialListener, input: Array<Float>, out: Array<Float>, frames: Int, sampleRate: Int) {
+    if frames <= 0 || sampleRate <= 0 { return }
+    let rate = sampleRate as Float
+    while voice.history.length() < SPATIAL_HISTORY { voice.history.push(0.0) }
+    let direction = spatialDirection(voice, listener)
+    let far = direction.get(3)
+    let wall = spatialWithin(voice.occlusion, 0.0, 1.0)
+    let loudness = spatialLoudness(far, voice.near, voice.rolloff) * (1.0 - 0.65 * wall)
+    // One filter for air and walls: the share of a step it makes a frame.
+    let open = 20000.0 / (1.0 + far / 60.0)
+    let cutoff = open * (1.0 - wall) + 600.0 * wall
+    let turn = 2.0 * SPATIAL_PI * cutoff / rate
+    let dull = turn / (1.0 + turn)
+    let left = spatialEarAt(direction, -1.0, loudness, rate)
+    let right = spatialEarAt(direction, 1.0, loudness, rate)
+    let wantedDelay = [left.delay, right.delay]
+    let wantedShadow = [left.shadow, right.shadow]
+    let wantedGain = [left.gain, right.gain]
+    if voice.fresh {
+        for e in 0..2 {
+            voice.delays.set(e, wantedDelay.get(e))
+            voice.shadows.set(e, wantedShadow.get(e))
+            voice.gains.set(e, wantedGain.get(e))
+        }
+        voice.dull = dull
+        voice.fresh = false
+    }
+    // The outer ear's echoes: frames late at 44.1 kHz by how high the sound
+    // is, as Brown and Duda fitted them.
+    let echoGain = [0.5, -1.0, 0.5, -0.25, 0.25]
+    let echoSpan = [1.0, 5.0, 5.0, 5.0, 5.0]
+    let echoBase = [2.0, 4.0, 7.0, 11.0, 13.0]
+    let echoTurn = [1.0, 0.5, 0.5, 0.5, 0.5]
+    let height = SPATIAL_PI * 0.5 - spatialAngle(direction.get(1))
+    let aside = SPATIAL_PI * 0.5 - spatialAngle(direction.get(0))
+    // Behind the head the outer ear hides them.
+    let front = 0.5 + 0.5 * direction.get(2)
+    let echoes = Array<Float>()
+    for k in 0..SPATIAL_ECHOES {
+        let late = echoSpan.get(k) * seen_cos(aside * 0.5) * seen_sin(echoTurn.get(k) * (SPATIAL_PI * 0.5 - height)) + echoBase.get(k)
+        echoes.push(late * rate / 44100.0)
+    }
+    let echoShare = 0.35 * front
+    let bend = 2.0 * SPATIAL_SOUND_SPEED / SPATIAL_HEAD_RADIUS
+    let double = 2.0 * rate
+    let scale = 1.0 / (double + bend)
+    let back = (bend - double) * scale
+    let count = frames as Float
+    for f in 0..frames {
+        let glide = ((f + 1) as Float) / count
+        let soft = voice.dull + (dull - voice.dull) * glide
+        voice.dullState = voice.dullState + soft * (input.get(f) - voice.dullState)
+        voice.history.set(voice.at % SPATIAL_HISTORY, voice.dullState)
+        voice.at = (voice.at + 1) % SPATIAL_HISTORY
+        // Alike at both ears, so made once.
+        var echo = 0.0
+        for k in 0..SPATIAL_ECHOES { echo = echo + echoGain.get(k) * spatialPast(voice, echoes.get(k)) }
+        echo = echo * echoShare
+        for e in 0..2 {
+            let delay = voice.delays.get(e) + (wantedDelay.get(e) - voice.delays.get(e)) * glide
+            let shadow = voice.shadows.get(e) + (wantedShadow.get(e) - voice.shadows.get(e)) * glide
+            let gain = voice.gains.get(e) + (wantedGain.get(e) - voice.gains.get(e)) * glide
+            let x = spatialPast(voice, delay) + echo
+            // (shadow s + bend) / (s + bend), by the bilinear rule.
+            let y = ((shadow * double + bend) * x + (bend - shadow * double) * voice.shadowIn.get(e)) * scale - back * voice.shadowOut.get(e)
+            voice.shadowIn.set(e, x)
+            voice.shadowOut.set(e, y)
+            out.set(2 * f + e, out.get(2 * f + e) + y * gain)
+        }
+    }
+    for e in 0..2 {
+        voice.delays.set(e, wantedDelay.get(e))
+        voice.shadows.set(e, wantedShadow.get(e))
+        voice.gains.set(e, wantedGain.get(e))
+        // Below hearing, and slow to compute with.
+        if voice.shadowOut.get(e) < 0.000000000001 && voice.shadowOut.get(e) > -0.000000000001 { voice.shadowOut.set(e, 0.0) }
+    }
+    voice.dull = dull
+}
+
+// A room `metres` across whose sound takes `seconds` to die away (to a
+// thousandth); hard walls keep the high notes (`softness` 0), soft ones do
+// not (1).
+fun spatialRoomNew(metres: Float, seconds: Float, softness: Float, wet: Float, sampleRate: Int) r: SpatialRoom {
+    let size = spatialWithin(metres, 1.0, 100.0)
+    // Lines of unlike lengths about the way across, so echoes do not add up.
+    let shares = [0.47, 0.59, 0.67, 0.79, 0.89, 1.01, 1.13, 1.27]
+    let lines = Array<Float>()
+    let starts = Array<Int>()
+    let lengths = Array<Int>()
+    let places = Array<Int>()
+    let low = Array<Float>()
+    var total = 0.0
+    for k in 0..SPATIAL_ROOM_LINES {
+        let length = (shares.get(k) * size / SPATIAL_SOUND_SPEED * (sampleRate as Float)) as Int + 31 + 2 * k
+        starts.push(lines.length())
+        lengths.push(length)
+        places.push(0)
+        low.push(0.0)
+        for i in 0..length { lines.push(0.0) }
+        total = total + (length as Float)
+    }
+    // Once round the mean line loses its share of the 60 dB.
+    let once = total / (SPATIAL_ROOM_LINES as Float) / (sampleRate as Float)
+    var feedback = 0.0
+    if seconds > 0.01 { feedback = spatialDecay(once / seconds) }
+    return SpatialRoom {
+        wet: spatialWithin(wet, 0.0, 1.0), feedback: feedback, damping: spatialWithin(softness, 0.0, 1.0) * 0.6,
+        lines: lines, starts: starts, lengths: lengths, places: places, low: low
+    }
+}
+
+// A thousandth to the power `share`.
+fun spatialDecay(share: Float) r: Float {
+    // e^-x by halving x until its series is short.
+    var x = 6.907755278982137 * share
+    if x > 40.0 { return 0.0 }
+    var halvings = 0
+    while x > 0.5 {
+        x = x * 0.5
+        halvings = halvings + 1
+    }
+    var result = 1.0 - x * (1.0 - x * 0.5 * (1.0 - x / 3.0 * (1.0 - x * 0.25 * (1.0 - x * 0.2 * (1.0 - x / 6.0)))))
+    for k in 0..halvings { result = result * result }
+    return result
+}
+
+// Sends `input` (one channel) into the room and adds what it gives back to
+// `out` (left and right in turn).
+fun spatialRoomMix(room: SpatialRoom, input: Array<Float>, out: Array<Float>, frames: Int) {
+    let count = SPATIAL_ROOM_LINES
+    for f in 0..frames {
+        var sum = 0.0
+        var left = 0.0
+        var right = 0.0
+        for k in 0..count {
+            let heard = room.lines.get(room.starts.get(k) + room.places.get(k))
+            // Walls take the high notes a little more each time round.
+            let mellow = heard + (room.low.get(k) - heard) * room.damping
+            room.low.set(k, mellow)
+            sum = sum + mellow
+            if k % 2 == 0 { left = left + mellow } else { right = right + mellow }
+        }
+        // Every line hears all of them, its own sign turned (Householder).
+        let shared = sum * 2.0 / (count as Float)
+        for k in 0..count {
+            let place = room.starts.get(k) + room.places.get(k)
+            var back = (room.low.get(k) - shared) * room.feedback + input.get(f)
+            if back < 0.000000000001 && back > -0.000000000001 { back = 0.0 }
+            room.lines.set(place, back)
+            room.places.set(k, (room.places.get(k) + 1) % room.lengths.get(k))
+        }
+        out.set(2 * f, out.get(2 * f) + left * room.wet * 0.35)
+        out.set(2 * f + 1, out.get(2 * f + 1) + right * room.wet * 0.35)
+    }
+}

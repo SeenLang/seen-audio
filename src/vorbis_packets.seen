@@ -1,0 +1,220 @@
+import seen_mem.memory.{MemView, memViewAlloc, memViewAt, memViewFree, memViewNull}
+// Vorbis packet decoding through libvorbis (E11): for Vorbis carried in a
+// container other than Ogg, such as a film's AVI audio stream, which hands
+// over the three header packets and then one audio packet per chunk.
+
+extern fun vorbis_info_init(vi: Int)
+extern fun vorbis_info_clear(vi: Int)
+extern fun vorbis_comment_init(vc: Int)
+extern fun vorbis_comment_clear(vc: Int)
+extern fun vorbis_synthesis_headerin(vi: Int, vc: Int, op: Int) r: Int32
+extern fun vorbis_synthesis_init(vd: Int, vi: Int) r: Int32
+extern fun vorbis_block_init(vd: Int, vb: Int) r: Int32
+extern fun vorbis_block_clear(vb: Int) r: Int32
+extern fun vorbis_dsp_clear(vd: Int)
+extern fun vorbis_synthesis(vb: Int, op: Int) r: Int32
+extern fun vorbis_synthesis_blockin(vd: Int, vb: Int) r: Int32
+extern fun vorbis_synthesis_pcmout(vd: Int, pcm: Int) r: Int32
+extern fun vorbis_synthesis_read(vd: Int, samples: Int32) r: Int32
+
+// One block holds every libvorbis struct (x86-64 sizes: vorbis_info 56,
+// vorbis_comment 32, vorbis_dsp_state 144, vorbis_block 192, ogg_packet 48)
+// and the pcmout pointer, each at an 8-byte aligned offset with room spare.
+let VORBIS_STATE_BYTES = 1024
+let VORBIS_INFO_OFFSET = 0
+let VORBIS_COMMENT_OFFSET = 64
+let VORBIS_DSP_OFFSET = 128
+let VORBIS_BLOCK_OFFSET = 320
+let VORBIS_PACKET_OFFSET = 576
+let VORBIS_PCM_OFFSET = 640
+// vorbis_info: int channels at 4, long rate at 8.
+let VORBIS_INFO_CHANNELS = 4
+let VORBIS_INFO_RATE = 8
+// ogg_packet: packet pointer, bytes, b_o_s, e_o_s, granulepos, packetno.
+let OGG_PACKET_DATA = 0
+let OGG_PACKET_BYTES = 8
+let OGG_PACKET_BOS = 16
+let OGG_PACKET_EOS = 24
+let OGG_PACKET_GRANULE = 32
+let OGG_PACKET_NO = 40
+let VORBIS_MAX_CHANNELS = 8
+
+class VorbisPacketDecoder {
+    var state: MemView
+    // Bytes of the packet being decoded; grown as needed.
+    var packet: MemView
+    var headers: Int
+    var ready: Bool
+    var channels: Int
+    var sampleRate: Int
+    var packetNo: Int
+
+    static fun closed() r: VorbisPacketDecoder {
+        return VorbisPacketDecoder {
+            state: memViewNull(), packet: memViewNull(), headers: 0, ready: false,
+            channels: 0, sampleRate: 0, packetNo: 0
+        }
+    }
+
+    fun address(offset: Int) r: Int {
+        this.state.checkRange(offset, 8)
+        return this.state.address + offset
+    }
+}
+
+fun vorbisPacketDecoderOpen() r: VorbisPacketDecoder {
+    var decoder = VorbisPacketDecoder.closed()
+    let state = memViewAlloc(VORBIS_STATE_BYTES)
+    if state.isNull() { return decoder }
+    for i in 0..VORBIS_STATE_BYTES { state.storeU8(i, 0) }
+    decoder.state = state
+    // Both structs live inside the state block.
+    unsafe {
+        vorbis_info_init(decoder.address(VORBIS_INFO_OFFSET))
+        vorbis_comment_init(decoder.address(VORBIS_COMMENT_OFFSET))
+    }
+    return decoder
+}
+
+// Copies `bytes` into the packet buffer and fills the ogg_packet.
+fun vorbisStagePacket(decoder: VorbisPacketDecoder, bytes: MemView, size: Int) r: Bool {
+    if size <= 0 { return false }
+    bytes.checkRange(0, size)
+    if decoder.packet.isNull() || decoder.packet.size < size {
+        if not decoder.packet.isNull() {
+            // The decoder holds the only view of its packet buffer.
+            unsafe { memViewFree(decoder.packet) }
+        }
+        var capacity = 4096
+        while capacity < size { capacity = capacity * 2 }
+        decoder.packet = memViewAlloc(capacity)
+        if decoder.packet.isNull() { return false }
+    }
+    decoder.packet.copyFrom(0, bytes, 0, size)
+    let op = decoder.state.slice(VORBIS_PACKET_OFFSET, 48)
+    op.storeI64(OGG_PACKET_DATA, decoder.packet.address)
+    op.storeI64(OGG_PACKET_BYTES, size)
+    var bos = 0
+    if decoder.packetNo == 0 { bos = 1 }
+    op.storeI64(OGG_PACKET_BOS, bos)
+    op.storeI64(OGG_PACKET_EOS, 0)
+    op.storeI64(OGG_PACKET_GRANULE, -1)
+    op.storeI64(OGG_PACKET_NO, decoder.packetNo)
+    decoder.packetNo = decoder.packetNo + 1
+    return true
+}
+
+// Feeds one of the three header packets, in order. After the third the
+// decoder is ready and channels/sampleRate are known.
+fun vorbisPacketHeader(decoder: VorbisPacketDecoder, bytes: MemView, size: Int) r: Bool {
+    if decoder.state.isNull() || decoder.headers >= 3 { return false }
+    if not vorbisStagePacket(decoder, bytes, size) { return false }
+    var result = -1
+    // vi, vc and op are inside the state block; op points at the packet buffer.
+    unsafe {
+        result = vorbis_synthesis_headerin(decoder.address(VORBIS_INFO_OFFSET),
+            decoder.address(VORBIS_COMMENT_OFFSET), decoder.address(VORBIS_PACKET_OFFSET)) as Int
+    }
+    if result != 0 { return false }
+    decoder.headers = decoder.headers + 1
+    if decoder.headers == 3 {
+        let channels = decoder.state.loadI32(VORBIS_INFO_OFFSET + VORBIS_INFO_CHANNELS)
+        let rate = decoder.state.loadI64(VORBIS_INFO_OFFSET + VORBIS_INFO_RATE)
+        if channels < 1 || channels > VORBIS_MAX_CHANNELS || rate <= 0 { return false }
+        var initResult = -1
+        var blockResult = -1
+        // vd and vb are inside the state block.
+        unsafe {
+            initResult = vorbis_synthesis_init(decoder.address(VORBIS_DSP_OFFSET), decoder.address(VORBIS_INFO_OFFSET)) as Int
+            if initResult == 0 {
+                blockResult = vorbis_block_init(decoder.address(VORBIS_DSP_OFFSET), decoder.address(VORBIS_BLOCK_OFFSET)) as Int
+            }
+        }
+        if initResult != 0 { return false }
+        decoder.channels = channels
+        decoder.sampleRate = rate
+        decoder.ready = blockResult == 0
+    }
+    return decoder.ready || decoder.headers < 3
+}
+
+// Feeds Xiph-split header packets held as byte arrays.
+fun vorbisPacketHeaders(decoder: VorbisPacketDecoder, packets: Array<Array<Int>>) r: Bool {
+    if packets.length() != 3 { return false }
+    for k in 0..3 {
+        let header = packets.get(k)
+        let size = header.length()
+        if size <= 0 { return false }
+        let bytes = memViewAlloc(size)
+        if bytes.isNull() { return false }
+        for i in 0..size { bytes.storeU8(i, header.get(i)) }
+        let ok = vorbisPacketHeader(decoder, bytes, size)
+        // This function holds the only view of the temporary block.
+        unsafe { memViewFree(bytes) }
+        if not ok { return false }
+    }
+    return decoder.ready
+}
+
+// Decodes one audio packet and appends its interleaved samples to `out`;
+// returns the frames appended (the first packet yields none).
+fun vorbisPacketDecode(decoder: VorbisPacketDecoder, bytes: MemView, size: Int, out: Array<Float>) r: Int {
+    if not decoder.ready { return 0 }
+    if not vorbisStagePacket(decoder, bytes, size) { return 0 }
+    let vd = decoder.address(VORBIS_DSP_OFFSET)
+    let vb = decoder.address(VORBIS_BLOCK_OFFSET)
+    var result = -1
+    // vb, op and vd are inside the state block.
+    unsafe { result = vorbis_synthesis(vb, decoder.address(VORBIS_PACKET_OFFSET)) as Int }
+    if result != 0 { return 0 }
+    unsafe { let _ = vorbis_synthesis_blockin(vd, vb) }
+    let channels = decoder.channels
+    var total = 0
+    var more = true
+    while more {
+        var frames = 0
+        // pcmout writes a float** into the state block.
+        unsafe { frames = vorbis_synthesis_pcmout(vd, decoder.address(VORBIS_PCM_OFFSET)) as Int }
+        if frames <= 0 {
+            more = false
+        } else {
+            var table = memViewNull()
+            // libvorbis owns channels pointers to `frames` floats each,
+            // valid until vorbis_synthesis_read.
+            unsafe { table = memViewAt(decoder.state.loadI64(VORBIS_PCM_OFFSET), channels * 8) }
+            var planes = Array<MemView>()
+            for c in 0..channels {
+                var plane = memViewNull()
+                unsafe { plane = memViewAt(table.loadI64(c * 8), frames * 4) }
+                planes.push(plane)
+            }
+            for f in 0..frames {
+                for c in 0..channels { out.push(planes.get(c).loadF32(f * 4)) }
+            }
+            unsafe { let _ = vorbis_synthesis_read(vd, frames as Int32) }
+            total = total + frames
+        }
+    }
+    return total
+}
+
+fun vorbisPacketDecoderClose(decoder: VorbisPacketDecoder) {
+    if decoder.state.isNull() { return }
+    // Each struct is inside the state block, cleared in reverse init order.
+    unsafe {
+        if decoder.ready {
+            let _ = vorbis_block_clear(decoder.address(VORBIS_BLOCK_OFFSET))
+            vorbis_dsp_clear(decoder.address(VORBIS_DSP_OFFSET))
+        }
+        vorbis_comment_clear(decoder.address(VORBIS_COMMENT_OFFSET))
+        vorbis_info_clear(decoder.address(VORBIS_INFO_OFFSET))
+    }
+    decoder.ready = false
+    // The decoder holds the only views of both blocks.
+    unsafe { memViewFree(decoder.state) }
+    decoder.state = memViewNull()
+    if not decoder.packet.isNull() {
+        unsafe { memViewFree(decoder.packet) }
+        decoder.packet = memViewNull()
+    }
+}
